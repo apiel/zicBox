@@ -9,9 +9,16 @@ SCREENSHOT_DIR := build/screenshots
 
 all: build_zic run
 
+# The UI is rendered with the software draw library into a CPU framebuffer and
+# uploaded as a single SFML texture, so no OpenGL draw calls are issued.
+# Use `make build_zic SCREEN_BUFFER_W=2048 SCREEN_BUFFER_H=2048` on small
+# machines to shrink the framebuffer.
+SCREEN_BUFFER_W ?= 8192
+SCREEN_BUFFER_H ?= 4096
+
 build_zic:
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -O2 -g -std=c++17 -fms-extensions -fpermissive -w -o $(BUILD_DIR)/zic zic.cpp $(INC) $(ALSA) $(CFLAGS) $(LDFLAGS) $(SFML)
+	$(CC) -O2 -g -std=c++17 -fms-extensions -fpermissive -w -o $(BUILD_DIR)/zic zic.cpp -DZIC_SCREEN_BUFFER_W=$(SCREEN_BUFFER_W) -DZIC_SCREEN_BUFFER_H=$(SCREEN_BUFFER_H) $(INC) $(ALSA) $(CFLAGS) $(LDFLAGS) $(SFML)
 
 run:
 	$(BUILD_DIR)/zic

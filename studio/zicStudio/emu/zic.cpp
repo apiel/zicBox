@@ -4,8 +4,9 @@
  * - one shared transport (play / stop / BPM) drives every track's sequencer
  * - every track has its own engine, panel, sequencer, mixer strip and colour
  * - one master FX bus (delay + reverb)
- * - the selected track is edited with its real instrument panel (reused from
- *   the standalone studios) and its sequencer, below the panel
+ * - the selected track is edited through a compact 32-knob panel and its
+ *   sequencer; the UI is drawn with the software `draw` library and uploaded
+ *   as a single texture, so the render path contains no OpenGL draw calls
  * - one project file remembers everything
  */
 
@@ -20,6 +21,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -37,6 +39,21 @@
 
 #include <SFML/Graphics.hpp>
 
+// Software framebuffer size. The draw library renders into this CPU buffer and
+// we upload it as a single texture per frame, so no OpenGL draw calls are made
+// for the UI. Width and height are separate so ultrawide/4K windows fit;
+// override them on smaller machines (e.g. -DZIC_SCREEN_BUFFER_W=2048).
+#ifndef ZIC_SCREEN_BUFFER_W
+#define ZIC_SCREEN_BUFFER_W 8192
+#endif
+#ifndef ZIC_SCREEN_BUFFER_H
+#define ZIC_SCREEN_BUFFER_H 4096
+#endif
+#define SCREEN_BUFFER_ROWS ZIC_SCREEN_BUFFER_H
+#define SCREEN_BUFFER_COLS ZIC_SCREEN_BUFFER_W
+#include "draw/draw.h"
+#include "draw/utils/Icon.h"
+
 #include "Persist.h"
 
 #include "studio/zicStudioKick/emu/Sequencer.h"
@@ -51,9 +68,7 @@
 #include "audio/engines/Fm4.h"
 #include "audio/effects/StudioFx.h"
 
-#include "ui/KickUi.h"
-#include "ui/AcidUi.h"
-#include "ui/Fm4Ui.h"
+#include "ui/Capture.h"
 
 static constexpr unsigned int SAMPLE_RATE = 44100;
 static constexpr size_t NUM_FRAMES = 512;
@@ -82,7 +97,6 @@ std::atomic<bool> acidMuted { false };
 std::atomic<float> masterVolume(0.8f);
 std::atomic<float> cpuUsage(0.0f);
 std::atomic<float> uiFps(0.0f);
-static float seqSplit = 0.0f;       // 0 = natural panel, 1 = panel shrunk to minimum
 std::atomic<float> masterMeter(0.0f);
 std::atomic<float> fxDelayTime(0.28f);
 std::atomic<float> fxDelayFeedback(0.35f);
@@ -105,26 +119,23 @@ struct ThreadInfo {
 struct Track {
     int index = 0;
     int type = ENGINE_KICK;
-    sf::Color color;
+    Color color;
 
     std::unique_ptr<Kick32v5> kick;
     std::unique_ptr<Kick32v5Panel::Panel> kickPanel;
     std::unique_ptr<Sequencer> kickSeq;
     kick_ui::Capture kickCap;
-    std::unique_ptr<kick_ui::EmuUi> kickUi;
     int kickScopePos = -1;
 
     std::unique_ptr<Acid32> acid;
     std::unique_ptr<Acid32Panel::Panel> acidPanel;
     std::unique_ptr<AcidSequencer> acidSeq;
     acid_ui::AcidCapture acidCap;
-    std::unique_ptr<acid_ui::EmuUi> acidUi;
 
     std::unique_ptr<Fm4> fm4;
     std::unique_ptr<Fm4Panel::Panel> fm4Panel;
     std::unique_ptr<Fm4Sequencer> fm4Seq;
     fm4_ui::Fm4Capture fm4Cap;
-    std::unique_ptr<fm4_ui::EmuUi> fm4Ui;
 
     float volume = 0.75f;
     float pan = 0.0f;
@@ -147,7 +158,7 @@ struct Track {
     std::atomic<bool> tapeFading { false };
     std::atomic<float> tapeFade { 1.0f };
 
-    Track(int i, sf::Color c)
+    Track(int i, Color c)
         : index(i)
         , color(c)
     {
@@ -162,21 +173,6 @@ struct Track {
         fm4 = std::make_unique<Fm4>(SAMPLE_RATE);
         fm4Panel = std::make_unique<Fm4Panel::Panel>(*fm4);
         fm4Seq = std::make_unique<Fm4Sequencer>(SAMPLE_RATE);
-    }
-
-    void createUis()
-    {
-        kickUi = std::make_unique<kick_ui::EmuUi>(*kickPanel, *kickSeq, kickCap);
-        kickUi->showTopBar = false;
-        kickUi->showSequencer = false;
-
-        acidUi = std::make_unique<acid_ui::EmuUi>(*acidPanel, *acidSeq, acidCap);
-        acidUi->showTopBar = false;
-        acidUi->showSequencer = false;
-
-        fm4Ui = std::make_unique<fm4_ui::EmuUi>(*fm4Panel, *fm4Seq, fm4Cap);
-        fm4Ui->showTopBar = false;
-        fm4Ui->showSequencer = false;
     }
 
     void setType(int t)
@@ -620,1145 +616,967 @@ void audioWorker(snd_pcm_t* pcm)
     }
 }
 
-// ---------------------------------------------------------------- UI
+// ================================================================ UI
+//
+// The UI renders into the draw library's CPU framebuffer and is uploaded as a
+// single SFML texture per frame. Layout and colours follow the original
+// zicStudio design: a fixed sidebar, a live engine visual on top, four cards of
+// eight knobs (with grouped sub-sections and preview curves), and the
+// sequencer pinned to the bottom.
 
 namespace Theme {
-inline sf::Color rgb(int r, int g, int b, int a = 255) { return sf::Color(r, g, b, a); }
-const sf::Color bg = rgb(10, 12, 16);
-const sf::Color card = rgb(18, 21, 27);
-const sf::Color cardLine = rgb(34, 38, 48);
-const sf::Color cell = rgb(27, 30, 38);
-const sf::Color track = rgb(44, 47, 58);
-const sf::Color cap = rgb(28, 30, 39);
-const sf::Color text = rgb(234, 236, 242);
-const sf::Color muted = rgb(126, 131, 148);
-const sf::Color faint = rgb(68, 72, 88);
-const sf::Color accent = rgb(56, 212, 255);
+const Color bg { 10, 12, 16, 255 };
+const Color panelBg { 12, 14, 18, 255 };
+const Color card { 17, 19, 25, 255 };
+const Color cardLine { 31, 34, 44, 255 };
+const Color cell { 26, 28, 36, 255 };
+const Color track { 44, 47, 58, 255 };
+const Color cap { 28, 30, 39, 255 };
+const Color text { 234, 236, 242, 255 };
+const Color muted { 126, 131, 148, 255 };
+const Color faint { 68, 72, 88, 255 };
+const Color amber { 255, 176, 64, 255 };
+const Color red { 255, 86, 98, 255 };
+const Color cyan { 56, 212, 255, 255 };
+const Color violet { 172, 128, 255, 255 };
+const Color green { 160, 235, 90, 255 };
+const Color pink { 255, 110, 200, 255 };
+const Color neon { 230, 255, 40, 255 };
 }
 
-static sf::Color alpha(sf::Color c, int a) { c.a = (sf::Uint8)std::clamp(a, 0, 255); return c; }
+static inline Color alphaC(Color c, int a)
+{
+    c.a = (uint8_t)std::clamp(a, 0, 255);
+    return c;
+}
 
-struct Layout {
-    bool wide = true;
-    bool seqRight = true;
-    float split = 0.0f;
-    float W = 1920.0f, H = 1080.0f;
-    sf::FloatRect sidebar, panel, seq;
+static inline Color mixC(Color a, Color b, float t)
+{
+    t = std::clamp(t, 0.0f, 1.0f);
+    return Color {
+        (uint8_t)(a.r + (b.r - a.r) * t),
+        (uint8_t)(a.g + (b.g - a.g) * t),
+        (uint8_t)(a.b + (b.b - a.b) * t),
+        (uint8_t)(a.a + (b.a - a.a) * t),
+    };
+}
+
+struct Box {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool contains(int px, int py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+    bool contains(Point p) const { return contains(p.x, p.y); }
 };
 
-static Layout makeLayout(bool wide, float winW, float winH, float split)
+// Rectangular slice of the framebuffer kept in RAM. Restoring it is a memcpy,
+// which is how the moving overlays erase their previous frame.
+struct RegionCache {
+    int x = 0, y = 0, w = 0, h = 0;
+    std::vector<Color> px;
+    bool valid = false;
+
+    void capture(Draw& d, int rx, int ry, int rw, int rh)
+    {
+        Size s = d.getScreenSize();
+        if (rx < 0) { rw += rx; rx = 0; }
+        if (ry < 0) { rh += ry; ry = 0; }
+        if (rx + rw > s.w) rw = s.w - rx;
+        if (ry + rh > s.h) rh = s.h - ry;
+        if (rw <= 0 || rh <= 0) { valid = false; return; }
+        x = rx; y = ry; w = rw; h = rh;
+        px.resize((size_t)rw * rh);
+        for (int j = 0; j < rh; ++j)
+            std::memcpy(&px[(size_t)j * rw], &d.screenBuffer[ry + j][rx], sizeof(Color) * rw);
+        valid = true;
+    }
+
+    void restore(Draw& d) const
+    {
+        if (!valid) return;
+        for (int j = 0; j < h; ++j)
+            std::memcpy(&d.screenBuffer[y + j][x], &px[(size_t)j * w], sizeof(Color) * w);
+    }
+};
+
+// ---------------------------------------------------------------- panel model
+struct PageDef {
+    const char* name;
+    const char* subtitle;
+    int pots[8];
+    int accent;
+};
+
+struct EngineDef {
+    const PageDef* pages;
+    const Color* accents;
+    int groupCount;
+    int (*gFirst)(int);
+    int (*gCount)(int);
+    const char* (*gName)(int);
+};
+
+static int kGF(int g) { return Kick32v5Panel::group(g).firstPot; }
+static int kGC(int g) { return Kick32v5Panel::group(g).count; }
+static const char* kGN(int g) { return Kick32v5Panel::group(g).name; }
+static int aGF(int g) { return Acid32Panel::group(g).firstPot; }
+static int aGC(int g) { return Acid32Panel::group(g).count; }
+static const char* aGN(int g) { return Acid32Panel::group(g).name; }
+static int fGF(int g) { return Fm4Panel::group(g).firstPot; }
+static int fGC(int g) { return Fm4Panel::group(g).count; }
+static const char* fGN(int g) { return Fm4Panel::group(g).name; }
+
+static const PageDef KICK_PAGES[4] = {
+    { "BODY", "amp, pitch drop, wave", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
+    { "BODY & FILTER", "body: phase, timbre  /  filter: 24 dB", { 8, 9, 10, 11, 12, 13, 14, 15 }, 2 },
+    { "DRIVE", "saturate, wrap, punch, comb", { 16, 17, 18, 19, 20, 21, 22, 23 }, 1 },
+    { "DRIVE", "bite, fuzz, vowel, click, phaser", { 24, 25, 26, 27, 28, 29, 30, 31 }, 1 },
+};
+static const PageDef ACID_PAGES[4] = {
+    { "OSCILLATOR", "morphing wave, unison, sub-oscillator & slide", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
+    { "ENVELOPES", "filter decay, punch envelope & amp ADSR", { 16, 17, 18, 19, 20, 21, 22, 23 }, 2 },
+    { "LADDER FILTER", "4-pole 24dB ladder, accent, HPF & modulation", { 8, 9, 10, 11, 12, 13, 14, 15 }, 1 },
+    { "SPATIAL FX", "overdrive, distortion, ping-pong delay & reverb", { 24, 25, 26, 27, 28, 29, 30, 31 }, 3 },
+};
+static const PageDef FM4_PAGES[4] = {
+    { "OPERATOR FM", "algorithm, ratios, harmonics, detune", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
+    { "AMP & LFO", "amp envelope, LFO rate, depth, shape", { 16, 17, 18, 19, 24, 25, 26, 27 }, 2 },
+    { "OPERATOR ENVS", "the A and B operator envelopes", { 8, 9, 10, 11, 12, 13, 14, 15 }, 1 },
+    { "FILTER & FX", "low-pass, drive, delay and reverb", { 20, 21, 22, 23, 28, 29, 30, 31 }, 3 },
+};
+
+static const Color KICK_ACCENTS[4] = { Theme::amber, Theme::red, Theme::cyan, Theme::violet };
+static const Color ACID_ACCENTS[4] = { Theme::amber, Theme::cyan, Theme::violet, Theme::red };
+static const Color FM4_ACCENTS[4] = { Theme::violet, Theme::amber, Theme::green, Theme::cyan };
+
+static const EngineDef ENGINES[3] = {
+    { KICK_PAGES, KICK_ACCENTS, Kick32v5Panel::GROUPS, kGF, kGC, kGN },
+    { ACID_PAGES, ACID_ACCENTS, Acid32Panel::GROUPS, aGF, aGC, aGN },
+    { FM4_PAGES, FM4_ACCENTS, Fm4Panel::GROUPS, fGF, fGC, fGN },
+};
+
+static const EngineDef& engineDef(int type)
+{
+    return ENGINES[std::clamp(type, 0, ENGINE_COUNT - 1)];
+}
+
+static int pageOfPot(const EngineDef& e, int pot)
+{
+    for (int p = 0; p < 4; ++p)
+        for (int s = 0; s < 8; ++s)
+            if (e.pages[p].pots[s] == pot) return p;
+    return 0;
+}
+
+static int slotOfPot(const EngineDef& e, int pot)
+{
+    for (int p = 0; p < 4; ++p)
+        for (int s = 0; s < 8; ++s)
+            if (e.pages[p].pots[s] == pot) return s;
+    return 0;
+}
+
+struct Layout {
+    int W = 1920, H = 1080;
+    bool wide = true;
+    Box sidebar, content;
+    Box visual, cards, seq;
+};
+
+static Layout makeLayout(int w, int h)
 {
     Layout l;
-    l.wide = wide;
-    l.seqRight = false; // sequencer is always below the panel
-    l.split = split;
-    l.W = winW;
-    l.H = winH;
-    float sb = wide ? 210.0f : 200.0f;
-    l.sidebar = { 0, 0, sb, winH };
-    float mx = sb, mw = winW - sb;
-    if (l.seqRight) {
-        // split 0 = balanced default, 1 = panel shrunk to the minimum
-        float base = std::max(700.0f, std::min(1320.0f, mw - 320.0f));
-        float pw = base - (base - 700.0f) * std::clamp(split, 0.0f, 1.0f);
-        l.panel = { mx, 0, pw, winH };
-        l.seq = { mx + pw, 0, mw - pw, winH };
-    } else {
-        // split 0 is the "natural panel" value used by the right layout; for
-        // the stacked layout fall back to a balanced 65/35 split.
-        float s = split > 0.05f ? split : 0.35f;
-        float ph = std::clamp(winH * (1.0f - s), 380.0f, winH - 200.0f);
-        l.panel = { mx, 0, mw, ph };
-        l.seq = { mx, ph, mw, winH - ph };
+    l.W = w;
+    l.H = h;
+    l.wide = w / (float)h >= 1.4f;
+    int sb = std::clamp((int)std::lround(w * 0.105f), 190, 230);
+    l.sidebar = { 0, 0, sb, h };
+    l.content = { sb, 0, w - sb, h };
+    Box c = l.content;
+    int pad = 8;
+    int visualH = std::clamp((int)(c.h * 0.20f), 130, 250);
+    int seqH = std::clamp((int)(c.h * 0.395f), 250, 470);
+    int cardsH = c.h - visualH - seqH;
+    if (cardsH < 260) { // too short: give the cards room, shrink the visual
+        int need = 260 - cardsH;
+        int take = std::min(need, visualH - 90);
+        visualH -= take;
+        cardsH += take;
     }
+    l.visual = { c.x + pad, c.y + pad, c.w - pad * 2, visualH - pad };
+    l.cards = { c.x + pad, l.visual.y + l.visual.h + pad, c.w - pad * 2, cardsH - pad };
+    l.seq = { c.x + pad, l.cards.y + l.cards.h + pad, c.w - pad * 2, c.h - (l.cards.y + l.cards.h + pad) - pad };
     return l;
 }
 
-static bool inRect(const sf::FloatRect& r, sf::Vector2f p) { return r.contains(p); }
-
 class StudioUi {
 public:
-    StudioUi() { loadFont(); }
+    StudioUi() { }
 
-    // True when the next frame would change something. The main loop uses this
-    // to skip drawing entirely while the app is idle.
-    bool wantsRedraw() const { return frameDirty || chromeDirty || panelDirty || systemModalOpen; }
-    bool monitorOpen() const { return systemModalOpen; }
-    void openMonitor() { systemModalOpen = true; frameDirty = true; }
-    void closeMonitor() { systemModalOpen = false; frameDirty = true; }
-
-    // Sample system-wide per-core CPU, per-thread process CPU and the process
-    // RSS. Cheap enough to run from the UI loop twice a second; no extra thread.
-    bool sampleSystem()
+    void relayout(int w, int h)
     {
-        auto now = std::chrono::steady_clock::now();
-        if (now - sysSampleAt < std::chrono::milliseconds(500)) return false;
-        double dtSec = std::chrono::duration<double>(now - sysSampleAt).count();
-        if (dtSec <= 0.0) dtSec = 0.5;
-        sysSampleAt = now;
-
-        std::vector<unsigned long long> active, total;
-        FILE* stat = std::fopen("/proc/stat", "r");
-        if (stat) {
-            char line[256];
-            while (std::fgets(line, sizeof(line), stat)) {
-                if (std::strncmp(line, "cpu", 3) != 0) break;
-                if (line[3] == ' ') continue; // aggregate line
-                unsigned long long user = 0, nice = 0, sys = 0, idle = 0;
-                unsigned long long iowait = 0, irq = 0, softirq = 0, steal = 0;
-                int n = std::sscanf(line, "cpu%*d %llu %llu %llu %llu %llu %llu %llu %llu",
-                    &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
-                if (n < 4) continue;
-                unsigned long long a = user + nice + sys + irq + softirq + steal;
-                active.push_back(a);
-                total.push_back(a + idle + iowait);
-            }
-            std::fclose(stat);
-        }
-
-        if (!total.empty()) {
-            std::vector<float> pct(total.size(), 0.0f);
-            if (prevCoreTotal.size() == total.size()) {
-                for (size_t i = 0; i < total.size(); ++i) {
-                    unsigned long long dt = total[i] - prevCoreTotal[i];
-                    if (dt == 0) continue;
-                    double p = 100.0 * (double)(active[i] - prevCoreActive[i]) / (double)dt;
-                    pct[i] = (float)std::clamp(p, 0.0, 100.0);
-                }
-            }
-            prevCoreActive = active;
-            prevCoreTotal = total;
-            coreCpuPct = pct;
-            float sum = 0.0f;
-            for (float p : pct) sum += p;
-            sysCpuAvg = pct.empty() ? 0.0f : sum / (float)pct.size();
-            coreSampled = true;
-        }
-
-        FILE* statm = std::fopen("/proc/self/statm", "r");
-        if (statm) {
-            unsigned long size = 0, rss = 0;
-            if (std::fscanf(statm, "%lu %lu", &size, &rss) == 2) {
-                long ps = sysconf(_SC_PAGESIZE);
-                procRamMb = (float)((double)rss * (double)ps / (1024.0 * 1024.0));
-            }
-            std::fclose(statm);
-        }
-
-        // per-thread CPU from /proc/self/task/*/stat
-        long clk = sysconf(_SC_CLK_TCK);
-        if (clk <= 0) clk = 100;
-        std::map<int, unsigned long long> ticksNow;
-        std::vector<ThreadInfo> sampled;
-        if (DIR* td = opendir("/proc/self/task")) {
-            while (dirent* de = readdir(td)) {
-                if (!std::isdigit((unsigned char)de->d_name[0])) continue;
-                int tid = std::atoi(de->d_name);
-                char path[64];
-                std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
-                FILE* f = std::fopen(path, "r");
-                if (!f) continue;
-                char line[512];
-                bool ok = std::fgets(line, sizeof(line), f) != nullptr;
-                std::fclose(f);
-                if (!ok) continue;
-
-                char* lp = std::strchr(line, '(');
-                char* rp = std::strrchr(line, ')');
-                if (!lp || !rp || rp <= lp) continue;
-                std::string name(lp + 1, rp);
-                std::istringstream iss(std::string(rp + 2));
-                std::vector<std::string> tok;
-                std::string s;
-                while (iss >> s) tok.push_back(s);
-                if (tok.size() < 37) continue;
-
-                unsigned long long ticks = std::strtoull(tok[11].c_str(), nullptr, 10) +
-                                           std::strtoull(tok[12].c_str(), nullptr, 10);
-                ticksNow[tid] = ticks;
-                ThreadInfo ti;
-                ti.tid = tid;
-                ti.name = name;
-                ti.core = std::atoi(tok[36].c_str());
-                auto prev = prevThreadTicks.find(tid);
-                if (prev != prevThreadTicks.end()) {
-                    double p = 100.0 * (double)(ticks - prev->second) / ((double)clk * dtSec);
-                    ti.cpu = (float)std::clamp(p, 0.0, 100.0);
-                }
-                sampled.push_back(std::move(ti));
-            }
-            closedir(td);
-        }
-        if (!sampled.empty()) {
-            prevThreadTicks = std::move(ticksNow);
-            std::sort(sampled.begin(), sampled.end(), [](const ThreadInfo& a, const ThreadInfo& b) { return a.cpu > b.cpu; });
-            threads = std::move(sampled);
-        }
-        return true;
+        layout = makeLayout(w, h);
+        sidebarLayout();
+        seqToolbar();
+        seqComputeGeometry();
+        fullRedraw = true;
+        chromeDirty = panelDirty = seqDirty = masterDirty = true;
     }
 
-    void draw(sf::RenderTarget& t, sf::Vector2f mouse)
+    void invalidateAll()
     {
-        int sel = selectedTrack.load();
-        Track& tr = *tracks[sel];
-        bool mv = masterView.load();
-        bool playing = transportPlaying.load();
+        fullRedraw = true;
+        chromeDirty = panelDirty = seqDirty = masterDirty = true;
+    }
 
-        // Only repaint the static shell when its contents actually change.
-        // Meters and the sequencer playhead are cheap overlays drawn below.
-        if (sel != chromeSel || mv != chromeMasterView || playing != chromePlaying || tr.type != chromeType) {
-            chromeSel = sel;
-            chromeMasterView = mv;
-            chromePlaying = playing;
-            chromeType = tr.type;
-            chromeDirty = true;
-        }
-        bool mouseInChrome = inRect(layout.sidebar, mouse) ||
-                             (!mv && (inRect(layout.seq, mouse) || splitterRect().contains(mouse)));
-        bool mouseWasInChrome = inRect(layout.sidebar, chromeMouse) ||
-                                (!chromeMasterView && (inRect(layout.seq, chromeMouse) || splitterRect().contains(chromeMouse)));
-        if ((mouseInChrome || mouseWasInChrome) && (mouse.x != chromeMouse.x || mouse.y != chromeMouse.y))
-            chromeDirty = true;
-        chromeMouse = mouse;
+    void openEngineMenu(int track) { engineMenuTrack = track; fullRedraw = true; }
+    bool monitorOpen() const { return systemModalOpen; }
+    void openMonitor() { systemModalOpen = true; modalDirty = true; }
+    void closeMonitor() { systemModalOpen = false; fullRedraw = true; }
 
-        // Slow refresh for the CPU/fps text (updated at ~2 Hz by the main loop).
+    void tick()
+    {
         auto now = std::chrono::steady_clock::now();
         if (now - chromeTextAt >= std::chrono::milliseconds(500)) {
             chromeTextAt = now;
             chromeDirty = true;
         }
+        if (sampleSystem()) {
+            chromeDirty = true;
+            if (systemModalOpen) modalDirty = true;
+        }
+    }
 
-        t.setView(baseView);
-        t.clear(Theme::bg);
-        if (chromeDirty || !chromeRTValid) drawChrome();
-        // Blit only the shell's two visible regions, not the whole window.
-        {
-            sf::Sprite side(chromeRT.getTexture(),
-                sf::IntRect(0, 0, (int)layout.sidebar.width, (int)std::ceil(layout.H)));
-            t.draw(side);
-            if (!mv) {
-                int x = (int)layout.sidebar.width;
-                int y = (int)std::max(0.0f, layout.seq.top - 4.0f);
-                int w = (int)std::ceil(layout.W - (float)x);
-                int h = (int)std::ceil(layout.H - (float)y);
-                sf::Sprite seq(chromeRT.getTexture(), sf::IntRect(x, y, w, h));
-                seq.setPosition((float)x, (float)y);
-                t.draw(seq);
+    bool needsFrame() const
+    {
+        if (fullRedraw || chromeDirty || panelDirty || seqDirty || masterDirty) return true;
+        if (modalDirty) return true;
+        if (transportPlaying.load()) return true;
+        if (masterMeter.load() > 0.02f) return true;
+        for (auto& tp : tracks)
+            if (tp->meter.load() > 0.02f || tp->tapeRecording.load() || tp->tapeFading.load()) return true;
+        return false;
+    }
+
+    void draw(Draw& d, Point mouse, bool inside)
+    {
+        ensureIcons(d);
+        mousePos = mouse;
+        mouseInside = inside;
+        bool mv = masterView.load();
+
+        if (fullRedraw) {
+            d.clear();
+            drawSidebar(d);
+            if (mv) drawMaster(d);
+            else {
+                drawVisual(d);
+                drawCards(d);
+                drawSeq(d);
+            }
+            sidebarCache.capture(d, layout.sidebar.x, layout.sidebar.y, layout.sidebar.w, layout.sidebar.h);
+            if (mv) masterCache.capture(d, layout.content.x, layout.content.y, layout.content.w, layout.content.h);
+            else seqCache.capture(d, layout.seq.x, layout.seq.y, layout.seq.w, layout.seq.h);
+            fullRedraw = false;
+            chromeDirty = panelDirty = seqDirty = masterDirty = false;
+        } else {
+            if (chromeDirty) {
+                drawSidebar(d);
+                sidebarCache.capture(d, layout.sidebar.x, layout.sidebar.y, layout.sidebar.w, layout.sidebar.h);
+                chromeDirty = false;
+            }
+            if (mv) {
+                if (masterDirty) {
+                    drawMaster(d);
+                    masterCache.capture(d, layout.content.x, layout.content.y, layout.content.w, layout.content.h);
+                    masterDirty = false;
+                }
+            } else {
+                if (panelDirty) { drawCards(d); panelDirty = false; }
+                if (seqDirty) {
+                    drawSeq(d);
+                    seqCache.capture(d, layout.seq.x, layout.seq.y, layout.seq.w, layout.seq.h);
+                    seqDirty = false;
+                }
             }
         }
 
-        // Lightweight live parts on top of the cached shell.
-        drawLiveMeters(t);
-
-        // The instrument panel (or master view) is the expensive content, and
-        // keeps its own cache/refresh policy.
-        if (mv)
-            drawMasterView(t, mouse);
-        else
-            drawInstrument(t, tr, mouse);
-
-        if (!mv) {
-            drawTape(t, tr);
-            drawSeqCursor(t, tr);
+        // dynamic layers: the spectrum/waveform is updated at half rate, the
+        // playhead and meters stay at the full frame rate
+        if (!mv && ((visualPhase++ & 1) == 0)) drawVisual(d);
+        if (sidebarCache.valid) {
+            sidebarCache.restore(d);
+            drawSidebarOverlay(d);
         }
-        if (systemModalOpen) drawSystemMonitorModal(t, mouse);
-
-        chromeDirty = false;
-        panelDirty = false;
-        frameDirty = false;
-    }
-
-    // Repaint the static shell (sidebar + sequencer + splitter) into a texture.
-    // Everything that animates is drawn as a small overlay in draw().
-    void drawChrome()
-    {
-        unsigned w = (unsigned)std::max(1.0f, std::ceil(layout.W));
-        unsigned h = (unsigned)std::max(1.0f, std::ceil(layout.H));
-        if (w != chromeW || h != chromeH) {
-            if (!chromeRT.create(w, h)) return;
-            chromeW = w;
-            chromeH = h;
-        }
-        int sel = selectedTrack.load();
-        Track& tr = *tracks[sel];
-        chromeRT.setView(baseView);
-        chromeRT.clear(Theme::bg);
-        cachingChrome = true;
-        drawSidebar(chromeRT, chromeMouse);
-        if (!masterView.load()) {
-            drawSequencer(chromeRT, tr, chromeMouse);
-            drawSplitter(chromeRT, chromeMouse);
-        }
-        cachingChrome = false;
-        chromeRT.display();
-        chromeRTValid = true;
-    }
-
-    // The only parts of the sidebar that move every frame: the activity meters.
-    void drawLiveMeters(sf::RenderTarget& t)
-    {
-        float lvl = std::clamp(masterMeter.load(), 0.0f, 1.0f);
-        if (lvl > 0.02f)
-            rrect(t, { masterViewBtnRect.left + masterViewBtnRect.width - 2, masterViewBtnRect.top + 4, 2, masterViewBtnRect.height - 8 },
-                1.0f, Theme::accent);
-        int sel = selectedTrack.load();
-        for (int i = 0; i < TRACK_COUNT; ++i) {
-            Track& tr = *tracks[i];
-            float m = std::clamp(tr.meter.load(), 0.0f, 1.0f);
-            if (tr.mute || m <= 0.02f) continue;
-            const sf::FloatRect& row = trackRowRect[i];
-            rrect(t, { row.left + row.width - 2, row.top + 4, 2, row.height - 8 }, 1.0f, sel == i ? tr.color : Theme::accent);
-        }
-    }
-
-    // The playhead moves at the sequencer rate, so keep it out of the cached
-    // shell and draw one cheap highlight each frame.
-    void drawSeqCursor(sf::RenderTarget& t, Track& tr)
-    {
-        if (tr.type == ENGINE_KICK) {
-            int cur = tr.kickSeq->current.load();
-            if (cur < 0) return;
-            SeqGeom g = seqGeom(tr);
-            int row = cur / 16, col = cur % 16;
-            if (row < 0 || row > 3) return;
-            sf::FloatRect r { g.left + col * g.colW + 2, g.top + row * g.rowH + 3, g.colW - 4, g.rowH - 6 };
-            rrect(t, r, 5.0f, sf::Color(255, 255, 255, 14), Theme::text);
-            return;
-        }
-
-        int cur, page;
-        if (tr.type == ENGINE_ACID) {
-            cur = tr.acidSeq->currentStep.load();
-            page = synthSeqState[tr.index].page;
-        } else {
-            cur = tr.fm4Seq->currentStep.load();
-            page = synthSeqState[tr.index].page;
-        }
-        int col = cur - page * 16;
-        if (col < 0 || col >= 16) return;
-        SynthGeom g = synthGeom();
-        float x = g.grid.left + col * g.cellW;
-        rrect(t, { x, g.grid.top, g.cellW, g.grid.height }, 0, sf::Color(230, 255, 40, 14));
-        rrect(t, { x, g.grid.top, 1, g.grid.height }, 0, sf::Color(230, 255, 40, 55));
-        rrect(t, { x + g.cellW - 1, g.grid.top, 1, g.grid.height }, 0, sf::Color(230, 255, 40, 55));
-    }
-
-    void drawSystemMonitorModal(sf::RenderTarget& t, sf::Vector2f mouse)
-    {
-        sf::RectangleShape dim({ layout.W, layout.H });
-        dim.setFillColor(sf::Color(0, 0, 0, 175));
-        t.draw(dim);
-
-        float w = std::clamp(layout.W * 0.68f, 720.0f, 1100.0f);
-        float h = std::clamp(layout.H * 0.70f, 560.0f, 820.0f);
-        float x = (layout.W - w) * 0.5f;
-        float y = (layout.H - h) * 0.5f;
-        monitorModalRect = { x, y, w, h };
-
-        rrect(t, monitorModalRect, 16.0f, sf::Color(16, 18, 24), Theme::cardLine);
-        rrect(t, { x + 24, y, w - 48, 3 }, 1.5f, alpha(Theme::accent, 170));
-        label(t, "SYSTEM MONITOR", x + 30, y + 22, 22, Theme::text, false, true, 1.0f);
-        label(t, "per-thread CPU   |   per-core load   |   process RSS", x + 32, y + 52, 11, Theme::muted, false, false, 0.4f);
-
-        monitorCloseRect = { x + w - 52, y + 20, 34, 34 };
-        bool closeHot = monitorCloseRect.contains(mouse);
-        rrect(t, monitorCloseRect, 8.0f, closeHot ? sf::Color(230, 70, 80) : Theme::cell, Theme::cardLine);
-        label(t, "X", monitorCloseRect.left + monitorCloseRect.width * 0.5f, monitorCloseRect.top + 9, 16,
-            closeHot ? sf::Color(255, 255, 255) : Theme::text, true, true);
-
-        // summary cards
-        float sy = y + 88.0f;
-        float gap = 14.0f;
-        float cardW = (w - 60.0f - gap * 3.0f) / 4.0f;
-        char vCpu[24], vSys[24], vRam[24], vCores[24];
-        snprintf(vCpu, sizeof(vCpu), "%.0f%%", cpuUsage.load());
-        snprintf(vSys, sizeof(vSys), "%.0f%%", sysCpuAvg);
-        if (procRamMb >= 1024.0f) snprintf(vRam, sizeof(vRam), "%.1f GB", procRamMb / 1024.0f);
-        else snprintf(vRam, sizeof(vRam), "%.0f MB", procRamMb);
-        snprintf(vCores, sizeof(vCores), "%d", (int)coreCpuPct.size());
-        const char* labels[4] = { "PROCESS CPU", "SYSTEM CPU", "PROCESS RAM", "CORES" };
-        const char* values[4] = { vCpu, vSys, vRam, vCores };
-        for (int i = 0; i < 4; ++i) {
-            sf::FloatRect c { x + 30 + i * (cardW + gap), sy, cardW, 70 };
-            rrect(t, c, 9.0f, Theme::card, Theme::cardLine);
-            label(t, labels[i], c.left + 12, c.top + 10, 11, Theme::muted, false, false, 1.0f);
-            sf::Color col = i == 1 ? sf::Color(255, 255, 255) : Theme::accent;
-            label(t, values[i], c.left + 12, c.top + 30, 24, col, false, true, 0.2f);
-        }
-
-        // per-thread table
-        float ty = sy + 96.0f;
-        float cpuCol = x + w - 330.0f;
-        label(t, "THREAD", x + 32, ty, 12, Theme::muted, false, false, 1.2f);
-        label(t, "CPU", cpuCol, ty, 12, Theme::muted, false, false, 1.2f);
-        label(t, "CORE", x + w - 100, ty, 12, Theme::muted, false, false, 1.2f);
-        rrect(t, { x + 30, ty + 20, w - 60, 1 }, 0, Theme::cardLine);
-
-        const float rowH = 32.0f;
-        float rowY = ty + 32.0f;
-        int maxRows = std::max(1, (int)((y + h - rowY - 46.0f) / rowH));
-        if (threads.empty()) {
-            label(t, "sampling...", x + 34, rowY + 8, 13, Theme::muted);
-        } else {
-            for (int i = 0; i < (int)threads.size() && i < maxRows; ++i) {
-                const ThreadInfo& th = threads[i];
-                float ry = rowY + i * rowH;
-                rrect(t, { x + 30, ry, w - 60, rowH - 2 }, 7.0f, Theme::card);
-                float lvl = std::clamp(th.cpu / 100.0f, 0.0f, 1.0f);
-                sf::Color col = lvl > 0.85f ? sf::Color(255, 86, 98)
-                              : (lvl > 0.6f ? sf::Color(255, 200, 60) : Theme::accent);
-                rrect(t, { x + 38, ry + 11, 5, 10 }, 2.5f, col);
-
-                std::string name = th.name + "   #" + std::to_string(th.tid);
-                label(t, name, x + 52, ry + 10, 12, Theme::text, false, false, 0.2f);
-
-                sf::FloatRect bar { cpuCol, ry + 12, 180, 8 };
-                rrect(t, bar, 4.0f, Theme::cell);
-                if (lvl > 0.005f)
-                    rrect(t, { bar.left, bar.top, bar.width * lvl, bar.height }, 4.0f, col);
-                char pct[16];
-                snprintf(pct, sizeof(pct), "%.0f%%", th.cpu);
-                labelR(t, pct, x + w - 118, ry + 10, 12, Theme::text, true, 0.2f);
-                char core[16];
-                snprintf(core, sizeof(core), "C%d", th.core);
-                label(t, core, x + w - 88, ry + 10, 12, Theme::muted, false, true, 0.2f);
+        if (mv) {
+            if (masterCache.valid) {
+                masterCache.restore(d);
+                drawMasterOverlay(d);
             }
+        } else if (seqCache.valid) {
+            seqCache.restore(d);
+            drawSeqOverlay(d);
         }
-
-        label(t, "click outside or press X / Esc to close", x + 32, y + h - 28, 10, Theme::muted);
+        if (engineMenuTrack >= 0) drawEngineMenu(d);
+        if (systemModalOpen) drawModal(d);
     }
 
-    void mousePressed(sf::Vector2f p, sf::Mouse::Button button, bool shift)
+    void mousePressed(Point p, sf::Mouse::Button button, bool shift)
     {
-        Layout& l = layout;
-        int sel = selectedTrack.load();
-        panelDragging = false;
-        panelDirty = true;
-        chromeDirty = true;
-
         if (systemModalOpen) {
-            if (monitorCloseRect.contains(p) || !monitorModalRect.contains(p)) closeMonitor();
-            frameDirty = true;
+            if (!modalRect.contains(p)) closeMonitor();
             return;
         }
-        if (cpuRect.contains(p)) { systemModalOpen = true; frameDirty = true; return; }
-
-        if (!masterView.load() && splitterRect().contains(p)) { dragSplit = true; return; }
-        if (inRect(l.sidebar, p)) { sidebarPressed(p, button, shift); return; }
-        if (masterView.load()) { masterPanelPressed(p, button, shift); return; }
-        if (inRect(l.seq, p)) { seqPressed(p, button, shift); return; }
-        if (inRect(l.panel, p)) {
-            Track& tr = *tracks[sel];
-            sf::Vector2f q;
-            if (toPanel(tr, p, q)) {
-                panelDragging = true;
-                panelMousePressed(tr, q, button, shift);
+        if (engineMenuTrack >= 0) {
+            for (int i = 0; i < ENGINE_COUNT; ++i) {
+                if (engineMenuOpt[i].contains(p)) {
+                    std::lock_guard<std::mutex> lock(audioMutex);
+                    tracks[engineMenuTrack]->setType(i);
+                    engineMenuTrack = -1;
+                    panelDirty = seqDirty = chromeDirty = true;
+                    return;
+                }
             }
+            if (!engineMenuRect.contains(p)) engineMenuTrack = -1;
+            fullRedraw = true;
+            return;
+        }
+        if (layout.sidebar.contains(p)) { sidebarPressed(p, button, shift); return; }
+        if (masterView.load()) { masterPressed(p, button, shift); return; }
+        if (layout.cards.contains(p)) { cardsPressed(p, button, shift); return; }
+        if (layout.seq.contains(p)) { seqPressed(p, button, shift); return; }
+        if (layout.visual.contains(p)) {
+            // the live visual doubles as a trigger: click fires the selected track
+            Track& tr = *tracks[selectedTrack.load()];
+            if (tr.type == ENGINE_KICK) triggerAudition(tr, 60);
         }
     }
 
     void mouseReleased()
     {
-        if (systemModalOpen) return;
-        chromeDirty = true;
-        for (auto& tp : tracks) {
-            tp->kickUi->mouseReleased();
-            tp->acidUi->mouseReleased();
-            tp->fm4Ui->mouseReleased();
-        }
         dragKind = DragNone;
+        dragTrack = -1;
+        dragPot = -1;
         dragFx = FxNone;
-        panelDragging = false;
-        dragSidebarVol = -1;
-        dragMasterVol = false;
-        dragMasterPanelVol = false;
-        dragSplit = false;
         seqPainting = false;
-        synthSeqReleased();
+        synthDragStep = -1;
+        synthDragLen = false;
+        synthDragScroll = false;
+        synthDragTrack = -1;
     }
 
-    void mouseMoved(sf::Vector2f p, bool shift)
+    void mouseMoved(Point p, bool shift)
     {
-        frameDirty = true;
-        if (systemModalOpen) return;
-        Layout& l = layout;
-        int sel = selectedTrack.load();
-        Track& tr = *tracks[sel];
-        if (inRect(l.sidebar, p) || (!masterView.load() && (inRect(l.seq, p) || splitterRect().contains(p))) ||
-            seqPainting || synthDragStep >= 0 || synthDragScroll ||
-            dragSidebarVol >= 0 || dragMasterVol || dragFx != FxNone)
-            chromeDirty = true;
-
-        if (dragSplit) {
-            float sbw = layout.sidebar.width;
-            if (layout.seqRight) {
-                float base = std::max(700.0f, std::min(1320.0f, layout.W - sbw - 320.0f));
-                float want = p.x - sbw;
-                layout.split = std::clamp((base - want) / std::max(1.0f, base - 700.0f), 0.0f, 1.0f);
-            } else {
-                layout.split = std::clamp(1.0f - p.y / std::max(1.0f, layout.H), 0.0f, 1.0f);
-            }
-            seqSplit = layout.split;
-            relayout(layout.W, layout.H);
-            return;
+        mousePos = p;
+        mouseInside = true;
+        if (!masterView.load() && engineMenuTrack < 0 && layout.cards.contains(p)) {
+            int hp = knobAt(p);
+            if (hp != hoverPot) { hoverPot = hp; panelDirty = true; }
         }
-        if (dragFx != FxNone) { fxDragSidebar(p); return; }
-        if (dragSidebarVol >= 0) { sidebarVolDrag(p); return; }
-        if (dragMasterVol) { masterVolDrag(p); return; }
-        if (dragMasterPanelVol) { masterPanelVolDrag(p); return; }
+        if (layout.sidebar.contains(p) && engineMenuTrack < 0) chromeDirty = true;
         if (seqPainting) { seqPaint(p); return; }
-
-        if (panelDragging) { panelMouseMoved(tr, toPanelRaw(tr, p), shift); return; }
-
-        if (synthDragStep >= 0 || synthDragScroll) {
-            int ti = synthDragTrack >= 0 ? synthDragTrack : selectedTrack.load();
-            Track& dt = *tracks[ti];
-            if (dt.type == ENGINE_ACID) synthSeqMoved(*dt.acidSeq, dt, p, shift);
-            else if (dt.type == ENGINE_FM4) synthSeqMoved(*dt.fm4Seq, dt, p, shift);
-            return;
-        }
-
-        if (inRect(l.panel, p)) {
-            sf::Vector2f q;
-            if (toPanel(tr, p, q)) panelMouseMoved(tr, q, shift);
+        if (synthDragStep >= 0 || synthDragScroll) { seqMoved(p, shift); return; }
+        if (dragKind == DragVolume && dragTrack >= 0 && dragTrack < TRACK_COUNT) {
+            Box r = trackVolRect[dragTrack];
+            tracks[dragTrack]->volume = std::clamp((p.x - r.x) / (float)std::max(1, r.w), 0.0f, 1.0f);
+            chromeDirty = true;
+        } else if (dragKind == DragMasterVol) {
+            Box r = masterVolRect;
+            masterVolume = std::clamp((p.x - r.x) / (float)std::max(1, r.w), 0.0f, 1.0f);
+            chromeDirty = true;
+        } else if (dragKind == DragKnob && dragPot >= 0) {
+            Track& tr = *tracks[selectedTrack.load()];
+            float n = std::clamp(dragStartNorm + (dragStartY - p.y) / 190.0f, 0.0f, 1.0f);
+            setPanelNorm(tr, dragPot, n);
+            panelDirty = true;
+        } else if (dragKind == DragMasterKnob && dragFx != FxNone) {
+            float n = std::clamp(dragStartNorm + (dragStartY - p.y) / 190.0f, 0.0f, 1.0f);
+            fxParam(dragFx) = n;
+            masterDirty = true;
         }
     }
 
-    void wheel(sf::Vector2f p, float delta, bool shift)
+    void wheel(Point p, float delta, bool shift)
     {
-        if (systemModalOpen) return;
-        Layout& l = layout;
-        int sel = selectedTrack.load();
-        Track& tr = *tracks[sel];
-        panelDirty = true;
-        chromeDirty = true;
-
-        if (inRect(l.sidebar, p)) {
-            sidebarWheel(p, delta, shift);
-        } else if (masterView.load()) {
-            masterPanelWheel(p, delta, shift);
-        } else if (inRect(l.panel, p)) {
-            sf::Vector2f q;
-            if (toPanel(tr, p, q)) panelWheel(tr, q, delta, shift);
-        } else if (inRect(l.seq, p)) {
-            seqWheel(p, delta, shift);
-        }
+        if (systemModalOpen || engineMenuTrack >= 0) return;
+        float dir = delta > 0 ? 1.0f : -1.0f;
+        if (layout.sidebar.contains(p)) { sidebarWheel(p, dir, shift); return; }
+        if (masterView.load()) { masterWheel(p, dir, shift); return; }
+        if (layout.cards.contains(p)) { cardsWheel(p, dir, shift); return; }
+        if (layout.seq.contains(p)) { seqWheel(p, dir, shift); return; }
     }
 
     void key(sf::Keyboard::Key k)
     {
-        if (systemModalOpen) return;
-        panelDirty = true;
-        chromeDirty = true;
+        if (systemModalOpen) {
+            if (k == sf::Keyboard::Escape) closeMonitor();
+            return;
+        }
         if (k == sf::Keyboard::Space || k == sf::Keyboard::P || k == sf::Keyboard::Return) {
             transportPlaying = !transportPlaying.load();
+            chromeDirty = true;
             return;
         }
         if (k >= sf::Keyboard::Num1 && k <= sf::Keyboard::Num8) {
             selectedTrack = (int)k - (int)sf::Keyboard::Num1;
+            masterView = false;
+            chromeDirty = panelDirty = seqDirty = true;
             return;
         }
-        int sel = selectedTrack.load();
-        Track& tr = *tracks[sel];
-        bool seqKey = k == sf::Keyboard::Tab || k == sf::Keyboard::Up || k == sf::Keyboard::Down ||
-                      k == sf::Keyboard::Left || k == sf::Keyboard::Right;
-        if (seqKey && tr.type == ENGINE_ACID) { synthSeqKey(*tr.acidSeq, tr, k); return; }
-        if (seqKey && tr.type == ENGINE_FM4) { synthSeqKey(*tr.fm4Seq, tr, k); return; }
-        // let the instrument panel have the keys too (presets etc.)
-        panelKey(tr, k);
+        if (k == sf::Keyboard::M) {
+            masterView = !masterView.load();
+            fullRedraw = true;
+            return;
+        }
+        if (!masterView.load()) seqKey(k);
     }
 
-    Layout layout { makeLayout(true, 1920.0f, 1080.0f, 0.0f) };
-    sf::View baseView;
-    sf::FloatRect baseViewport { 0, 0, 1, 1 };
+    bool sampleSystem();
 
-    // Static shell cache: sidebar, sequencer and splitter. Only repainted when
-    // input/state changes; meters and the playhead are overlays in draw().
-    sf::RenderTexture chromeRT;
-    bool chromeRTValid = false;
+private:
+    enum DragKind { DragNone, DragVolume, DragMasterVol, DragKnob, DragMasterKnob };
+    enum FxKnob { FxNone = -1, FxDelayTime = 0, FxDelayFeedback, FxDelayLevel, FxReverbSize, FxReverbLevel };
+
+    Layout layout;
+    RegionCache sidebarCache, seqCache, masterCache;
+
+    bool fullRedraw = true;
     bool chromeDirty = true;
-    bool cachingChrome = false;
-    bool frameDirty = true;
-    unsigned chromeW = 0, chromeH = 0;
-    std::chrono::steady_clock::time_point chromeTextAt = std::chrono::steady_clock::now();
-    int chromeSel = -1;
-    int chromeType = -1;
-    bool chromeMasterView = false;
-    bool chromePlaying = false;
-    sf::Vector2f chromeMouse { -10000.0f, -10000.0f };
-    sf::VertexArray tapeRibbon;
+    bool panelDirty = true;
+    bool seqDirty = true;
+    bool masterDirty = true;
+    bool modalDirty = false;
+    bool systemModalOpen = false;
+    uint32_t visualPhase = 0;
+    float masterAnim = 0.0f;
+    std::unique_ptr<Icon> icons;
+    std::function<void(Point, Size, Color)> icoCog, icoPlay, icoStop, icoAudio, icoTape, icoNote, icoTrash;
 
-    // system monitor (sampled from /proc on the UI thread)
+    void ensureIcons(Draw& d)
+    {
+        if (icons) return;
+        icons = std::make_unique<Icon>(d);
+        icoCog = icons->get("&icon::menu");
+        icoPlay = icons->get("&icon::play::filled");
+        icoStop = icons->get("&icon::stop::filled");
+        icoAudio = icons->get("&icon::audio");
+        icoTape = icons->get("&icon::tape");
+        icoNote = icons->get("&icon::musicNote");
+        icoTrash = icons->get("&icon::trash");
+    }
+
+    Point mousePos { -10000, -10000 };
+    bool mouseInside = false;
+    std::chrono::steady_clock::time_point chromeTextAt = std::chrono::steady_clock::now();
+
+    DragKind dragKind = DragNone;
+    int dragTrack = -1;
+    int dragPot = -1;
+    float dragStartY = 0.0f;
+    float dragStartNorm = 0.0f;
+    int dragFx = FxNone;
+
+    // sidebar geometry
+    Box cpuRect, masterRowRect, masterVolRect, masterFxPillRect;
+    Box trackRowRect[TRACK_COUNT], trackVolRect[TRACK_COUNT];
+    Box trackMuteRect[TRACK_COUNT], trackSoloRect[TRACK_COUNT], trackCogRect[TRACK_COUNT];
+    Box playBtnRect, bpmMinusRect, bpmBoxRect, bpmPlusRect;
+    Box modalRect;
+
+    // engine menu
+    int engineMenuTrack = -1;
+    Box engineMenuRect, engineMenuOpt[ENGINE_COUNT];
+
+    // panel geometry
+    Box cardRect[4];
+    int hoverPot = -1;
+
+    // sequencer state (page / selected step / lowest visible note)
+    struct SeqState { int page = 0; int edit = -1; int base = 30; };
+    SeqState seqState[TRACK_COUNT];
+    Box seqGridRect, seqGridRectDraw, seqScrollRect;
+    Box seqBtn16, seqBtn32, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
+    Box stripRect[5];
+    int seqRows = 4;
+    float seqCellW = 10.0f;
+    float seqCellH = 10.0f;
+    bool seqPainting = false, seqPaintOn = false;
+    int synthDragStep = -1, synthDragTrack = -1;
+    bool synthDragLen = false, synthDragScroll = false;
+
+    // master view
+    Box masterPanelVolRect, masterPanelMeterRect;
+    Box masterFxRect[5];
+
+    // system monitor
     std::vector<float> coreCpuPct;
     std::vector<unsigned long long> prevCoreActive, prevCoreTotal;
     float sysCpuAvg = 0.0f;
     float procRamMb = 0.0f;
-    bool coreSampled = false;
     std::chrono::steady_clock::time_point sysSampleAt = std::chrono::steady_clock::now();
+    struct ThreadInfo { int tid = 0; std::string name; float cpu = 0.0f; int core = 0; };
     std::vector<ThreadInfo> threads;
     std::map<int, unsigned long long> prevThreadTicks;
-    bool systemModalOpen = false;
-    sf::FloatRect monitorModalRect;
-    sf::FloatRect monitorCloseRect;
 
-    // The instrument panel is the expensive part of the frame (dozens of
-    // knobs + labels + scopes). Cache it in a texture and only repaint when
-    // something actually changed, or a few times per second for the scopes.
-    sf::RenderTexture panelRT;
-    bool panelRTValid = false;
-    bool panelDirty = true;
-    int panelRTKey = -1;
-    unsigned panelRTW = 0, panelRTH = 0;
-    int panelRTFrame = 0;
-    sf::Vector2f panelRTMouse { -1, -1 };
-
-    void relayout(float w, float h)
+    // ------------------------------------------------------------ primitives
+    void fill(Draw& d, Box b, Color c) { if (b.w > 0 && b.h > 0) d.filledRect({ b.x, b.y }, { b.w, b.h }, { c }); }
+    void rfill(Draw& d, Box b, int r, Color c) { if (b.w > 0 && b.h > 0) d.filledRect({ b.x, b.y }, { b.w, b.h }, (uint8_t)std::clamp(r, 0, 255), { c }); }
+    void stroke(Draw& d, Box b, Color c, int th = 1) { if (b.w > 0 && b.h > 0) d.rect({ b.x, b.y }, { b.w, b.h }, { c, th }); }
+    void rstroke(Draw& d, Box b, int r, Color c, int th = 1) { if (b.w > 0 && b.h > 0) d.rect({ b.x, b.y }, { b.w, b.h }, (uint8_t)std::clamp(r, 0, 255), { c, th }); }
+    void hline(Draw& d, int x, int y, int w, Color c) { if (w > 0) d.line({ x, y }, { x + w, y }, { c }); }
+    void vline(Draw& d, int x, int y, int h, Color c) { if (h > 0) d.line({ x, y }, { x, y + h }, { c }); }
+    void vdash(Draw& d, int x, int y, int h, Color c, int on = 4, int off = 4)
     {
-        bool wide = w / h >= 1.4f;
-        layout = makeLayout(wide, w, h, seqSplit);
-        // Keep every track's panel in the same responsive mode, so a click right
-        // after switching tracks maps to the right knobs.
-        for (auto& tp : tracks) {
-            if (!tp->kickUi) continue;
-            tp->kickUi->setWideLayout(wide, layout.panel.width - 24.0f);
-            tp->acidUi->setWideLayout(wide, layout.panel.width - 24.0f);
-            tp->fm4Ui->setWideLayout(wide, layout.panel.width - 24.0f);
-        }
-        chromeDirty = true;
+        for (int k = 0; k < h; k += on + off)
+            vline(d, x, y + k, std::min(on, h - k), c);
     }
 
-private:
-    enum DragKind { DragNone, DragVolume, DragPan, DragDelaySend, DragReverbSend };
-    DragKind dragKind = DragNone;
-    int dragTrack = -1;
-    float dragStart = 0.0f;
-    bool panelDragging = false;
-
-    enum FxKnob { FxNone, FxDelayTime, FxDelayFeedback, FxDelayLevel, FxReverbSize, FxReverbLevel };
-    FxKnob dragFx = FxNone;
-    static constexpr int FX_KNOBS = 5;
-    int dragSidebarVol = -1;
-    bool dragMasterVol = false;
-    bool dragMasterPanelVol = false;
-    bool dragSplit = false;
-    int engineMenuTrack = -1;   // track whose engine cog menu is open
-    sf::FloatRect seqPosRect;
-    int seqSelected = -1;       // sequencer step whose edit strip is open
-    bool seqPainting = false;   // dragging across the grid paints notes
-    bool seqPaintOn = true;
-    int synthDragStep = -1;
-    int synthDragTrack = -1;
-    bool synthDragLen = false;
-    bool synthDragScroll = false;
-    sf::FloatRect trackCogRect[TRACK_COUNT];
-    sf::FloatRect trackRowRect[TRACK_COUNT];
-    sf::FloatRect trackVolRect[TRACK_COUNT];
-    sf::FloatRect trackMuteRect[TRACK_COUNT];
-    sf::FloatRect trackSoloRect[TRACK_COUNT];
-    sf::FloatRect engineDropRect;
-    sf::FloatRect engineDropItemRect[ENGINE_COUNT];
-    sf::FloatRect masterVolRect;
-    sf::FloatRect masterViewBtnRect;
-    sf::FloatRect masterPanelVolRect;
-    sf::FloatRect masterPanelFxRect[FX_KNOBS];
-    sf::FloatRect masterPanelMeterRect;
-    sf::FloatRect playBtnRect;
-    sf::FloatRect bpmBoxRect, bpmMinusRect, bpmPlusRect;
-    sf::FloatRect cpuRect;
-    float dragFxStart = 0.0f;
-    float dragFxY = 0.0f;
-    float masterAnim = 0.0f;
-
-    sf::Font font, fontBold;
-    bool haveBold = false;
-
-    void loadFont()
+    // Bold is faked by one extra pixel of tracking and a 1px double strike.
+    void text(Draw& d, std::string_view s, int x, int y, int size, Color c, bool center = false, bool bold = false, int maxW = 0)
     {
-        const char* paths[] = {
-            "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
-            "../../../draw/fonts/Roboto-Regular.ttf", "../../draw/fonts/Roboto-Regular.ttf",
-            "../draw/fonts/Roboto-Regular.ttf", "draw/fonts/Roboto-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        if (s.empty()) return;
+        DrawTextOptions o;
+        o.color = c;
+        o.maxWidth = maxW;
+        o.fontSpacing = bold ? 2 : 1;
+        std::string str(s);
+        for (char& ch : str) if ((unsigned char)ch < 32 || (unsigned char)ch > 126) ch = ' ';
+        if (center) {
+            d.textCentered({ x, y }, str, (uint32_t)size, o);
+            if (bold) d.textCentered({ x + 1, y }, str, (uint32_t)size, o);
+        } else {
+            d.text({ x, y }, str, (uint32_t)size, o);
+            if (bold) d.text({ x + 1, y }, str, (uint32_t)size, o);
+        }
+    }
+
+    void textR(Draw& d, std::string_view s, int rightX, int y, int size, Color c, bool bold = false)
+    {
+        if (s.empty()) return;
+        DrawTextOptions o;
+        o.color = c;
+        o.fontSpacing = bold ? 2 : 1;
+        std::string str(s);
+        for (char& ch : str) if ((unsigned char)ch < 32 || (unsigned char)ch > 126) ch = ' ';
+        d.textRight({ rightX, y }, str, (uint32_t)size, o);
+        if (bold) d.textRight({ rightX + 1, y }, str, (uint32_t)size, o);
+    }
+
+    int textW(std::string_view s, int size, bool bold = false) const
+    {
+        return (int)(s.size() * size * 0.62f) + (bold ? (int)s.size() : 0);
+    }
+
+    // degrees, 0 = up, clockwise (converted to the draw library's 0 = right)
+    void knobArc(Draw& d, int cx, int cy, int r, float a0, float a1, Color c, int th)
+    {
+        d.arc({ cx, cy }, r, (int)std::lround(a0 - 90.0f), (int)std::lround(a1 - 90.0f), { c, th });
+    }
+
+    // one small waveform glyph (0 sine, 1 triangle, 2 square, 3 saw)
+    void waveGlyph(Draw& d, int x, int y, int w, int h, int kind, Color c)
+    {
+        int py = y + h / 2;
+        for (int i = 0; i < w; ++i) {
+            float t = w > 1 ? i / (float)(w - 1) : 0.0f;
+            float v = 0.0f;
+            if (kind == 0) v = std::sin(t * 6.2831853f);
+            else if (kind == 1) v = 1.0f - 4.0f * std::fabs(t - 0.5f);
+            else if (kind == 2) v = t < 0.5f ? 1.0f : -1.0f;
+            else v = t * 2.0f - 1.0f;
+            int yy = y + h / 2 - (int)(v * (h / 2 - 1));
+            if (i) d.line({ x + i - 1, py }, { x + i, yy }, { c });
+            py = yy;
+        }
+    }
+
+    // A small waveform drawn as a ring around the wave knob, morphing with it.
+    void waveRing(Draw& d, int cx, int cy, int r, float n, Color c)
+    {
+        int R = r + 10;
+        int px = 0, py = 0;
+        int kind = n < 0.25f ? 0 : (n < 0.5f ? 1 : (n < 0.75f ? 2 : 3));
+        int cycles = 2;
+        for (int i = 0; i <= 120; ++i) {
+            float a = i * 6.2831853f / 120.0f;
+            float t = (a / 6.2831853f) * cycles;
+            float u = t - std::floor(t);
+            float v;
+            if (kind == 0) v = std::sin(t * 6.2831853f);
+            else if (kind == 1) v = 1.0f - 4.0f * std::fabs(u - 0.5f);
+            else if (kind == 2) v = u < 0.5f ? 1.0f : -1.0f;
+            else v = u * 2.0f - 1.0f;
+            int rr = R + (int)std::lround(v * 3.0f);
+            int x = cx + (int)std::lround(std::cos(a) * rr);
+            int y = cy + (int)std::lround(std::sin(a) * rr);
+            if (i) d.line({ px, py }, { x, y }, { alphaC(c, 150) });
+            px = x;
+            py = y;
+        }
+    }
+
+    void drawKnob(Draw& d, int cx, int cy, int r, float n, float defNorm, Color accent, bool centered,
+        const char* label, const char* value, bool hover)
+    {
+        Color ring = hover ? Theme::text : Theme::track;
+        d.filledCircle({ cx, cy }, r + 6, { Theme::card });
+        knobArc(d, cx, cy, r, -135.0f, 135.0f, ring, 4);
+
+        // default / sweet-spot tick
+        if (defNorm >= 0.0f) {
+            float a = (-135.0f + 270.0f * std::clamp(defNorm, 0.0f, 1.0f)) * 3.14159265f / 180.0f;
+            int tx = cx + (int)std::lround(std::sin(a) * (r + 7));
+            int ty = cy - (int)std::lround(std::cos(a) * (r + 7));
+            d.filledCircle({ tx, ty }, 2, { hover ? alphaC(Theme::text, 200) : alphaC(Theme::faint, 190) });
+        }
+
+        float from = centered ? 0.0f : -135.0f;
+        float to = -135.0f + 270.0f * std::clamp(n, 0.0f, 1.0f);
+        if (centered) {
+            float a0 = std::min(0.0f, to), a1 = std::max(0.0f, to);
+            if (a1 - a0 > 0.5f) {
+                knobArc(d, cx, cy, r, a0, a1, alphaC(accent, hover ? 70 : 32), hover ? 12 : 9);
+                knobArc(d, cx, cy, r, a0, a1, accent, 5);
+            }
+        } else if (to - from > 0.5f) {
+            knobArc(d, cx, cy, r, from, to, alphaC(accent, hover ? 70 : 32), hover ? 12 : 9);
+            knobArc(d, cx, cy, r, from, to, accent, 5);
+        }
+        d.filledCircle({ cx, cy }, (int)(r * 0.72f), { hover ? Color { 52, 56, 70, 255 } : Theme::cardLine });
+        d.filledCircle({ cx, cy }, (int)(r * 0.66f), { Theme::cap });
+        float a = to * 3.14159265f / 180.0f;
+        int ix0 = cx + (int)(std::sin(a) * r * 0.28f);
+        int iy0 = cy - (int)(std::cos(a) * r * 0.28f);
+        int ix1 = cx + (int)(std::sin(a) * r * 0.60f);
+        int iy1 = cy - (int)(std::cos(a) * r * 0.60f);
+        d.line({ ix0, iy0 }, { ix1, iy1 }, { Theme::text, 2 });
+        d.filledCircle({ ix1, iy1 }, hover ? 3 : 2, { hover ? accent : Theme::text });
+        int labelSize = r >= 20 ? 12 : 8;
+        if (label && label[0]) text(d, label, cx, cy + r + 6, labelSize, hover ? Theme::text : Color { 176, 181, 196, 255 }, true);
+        if (value && value[0] && r >= 15) text(d, value, cx, cy + r + (labelSize == 12 ? 22 : 18), 8, hover ? accent : Theme::muted, true);
+    }
+
+    static void noteName(int n, char* buf, size_t size)
+    {
+        static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        snprintf(buf, size, "%s%d", names[((n % 12) + 12) % 12], n / 12 - 1);
+    }
+
+    // ------------------------------------------------------------ panel model
+    static const char* potLabel(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot).label;
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot).label;
+        return tr.fm4Panel->param(pot).label;
+    }
+
+    static float potDefaultNorm(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->defaultNorm(pot);
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->defaultNorm(pot);
+        return tr.fm4Panel->defaultNorm(pot);
+    }
+
+    static float potNorm(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->norm(pot);
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->norm(pot);
+        return tr.fm4Panel->norm(pot);
+    }
+
+    static bool potCentered(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->isCentered(pot);
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->isCentered(pot);
+        return tr.fm4Panel->isCentered(pot);
+    }
+
+    static void potValue(Track& tr, int pot, char* buf, size_t n)
+    {
+        if (tr.type == ENGINE_KICK) tr.kickPanel->formatValue(pot, buf, n);
+        else if (tr.type == ENGINE_ACID) tr.acidPanel->formatValue(pot, buf, n);
+        else tr.fm4Panel->formatValue(pot, buf, n);
+    }
+
+    static float potRaw(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot).value;
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot).value;
+        return tr.fm4Panel->param(pot).value;
+    }
+
+    void setPanelNorm(Track& tr, int pot, float n)
+    {
+        std::lock_guard<std::mutex> lock(audioMutex);
+        if (tr.type == ENGINE_KICK) tr.kickPanel->set(pot, n);
+        else if (tr.type == ENGINE_ACID) tr.acidPanel->set(pot, n);
+        else tr.fm4Panel->set(pot, n);
+    }
+
+    void resetPanelPot(Track& tr, int pot)
+    {
+        std::lock_guard<std::mutex> lock(audioMutex);
+        if (tr.type == ENGINE_KICK) tr.kickPanel->reset(pot);
+        else if (tr.type == ENGINE_ACID) tr.acidPanel->reset(pot);
+        else tr.fm4Panel->reset(pot);
+    }
+
+    // ------------------------------------------------------------ card geometry
+    Box zoneCard(int p) const
+    {
+        Box a = layout.cards;
+        if (layout.wide) {
+            if (a.w < 900) { // fold to 2x2 when the cards get too narrow
+                int cw = (a.w - 12) / 2;
+                int ch = (a.h - 12) / 2;
+                return { a.x + (p % 2) * (cw + 12), a.y + (p / 2) * (ch + 12), cw, ch };
+            }
+            int gap = 12;
+            int cw = (a.w - gap * 3) / 4;
+            return { a.x + p * (cw + gap), a.y, cw, a.h };
+        }
+        int gap = 12;
+        int cw = (a.w - gap) / 2;
+        int ch = (a.h - gap) / 2;
+        return { a.x + (p % 2) * (cw + gap), a.y + (p / 2) * (ch + gap), cw, ch };
+    }
+
+    int cardHeaderH(int p) const
+    {
+        Box r = zoneCard(p);
+        return std::clamp((int)(r.h * 0.13f), 40, 58);
+    }
+
+    Box potCell(int pot) const
+    {
+        const EngineDef& e = engineDef(tracks[selectedTrack.load()]->type);
+        int p = pageOfPot(e, pot);
+        int s = slotOfPot(e, pot);
+        Box r = zoneCard(p);
+        int head = cardHeaderH(p);
+        int cw = r.w / 4;
+        int rh = (r.h - head) / 2;
+        return { r.x + (s % 4) * cw, r.y + head + (s / 4) * rh, cw, rh };
+    }
+
+    int knobR(const Box& cell) const
+    {
+        return std::clamp((int)(std::min(cell.w * 0.24f, cell.h * 0.30f)), 12, 44);
+    }
+
+    int knobCenterY(const Box& c, int rad) const
+    {
+        int blockH = 2 * rad + (rad >= 20 ? 32 : 26);
+        int top = c.y + std::max(2, (c.h - blockH) / 2);
+        return top + rad;
+    }
+
+    int knobAt(Point p) const
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        const EngineDef& e = engineDef(tr.type);
+        for (int i = 0; i < 32; ++i) {
+            Box c = potCell(i);
+            int r = knobR(c);
+            int cx = c.x + c.w / 2;
+            int cy = knobCenterY(c, r);
+            int dx = p.x - cx, dy = p.y - cy;
+            if (dx * dx + dy * dy <= (r + 12) * (r + 12)) return i;
+        }
+        (void)e;
+        return -1;
+    }
+
+    void drawCards(Draw& d)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        const EngineDef& e = engineDef(tr.type);
+        fill(d, layout.cards, Theme::panelBg);
+        hoverPot = mouseInside ? knobAt(mousePos) : -1;
+
+        if (layout.wide && layout.cards.w >= 900) {
+            for (int p = 0; p < 3; ++p) {
+                Box a = zoneCard(p), b = zoneCard(p + 1);
+                int gx = (a.x + a.w + b.x) / 2;
+                int gy = a.y + a.h / 2;
+                d.filledPolygon(std::vector<Point> { { gx - 4, gy - 6 }, { gx + 5, gy }, { gx - 4, gy + 6 } },
+                    { alphaC(Theme::muted, 90) });
+            }
+        }
+        for (int p = 0; p < 4; ++p) {
+            Box r = zoneCard(p);
+            cardRect[p] = r;
+            const PageDef& pg = e.pages[p];
+            Color acc = e.accents[pg.accent];
+            int head = cardHeaderH(p);
+            rfill(d, r, 12, Theme::card);
+            rstroke(d, r, 12, mixC(Theme::cardLine, acc, 0.20f));
+            rfill(d, { r.x + 14, r.y, r.w - 28, 3 }, 2, alphaC(acc, 200));
+
+            int pvw = std::min(260, (int)(r.w * 0.44f));
+            Box pv { r.x + r.w - pvw - 12, r.y + 7, pvw, head - 14 };
+            int titleMax = std::max(40, pv.x - (r.x + 16) - 8);
+            text(d, pg.name, r.x + 16, r.y + 12, 12, acc, false, true, titleMax);
+            text(d, pg.subtitle, r.x + 16, r.y + 28, 8, Theme::muted, false, false, titleMax);
+            if (pv.w > 60 && pv.h > 16) drawPreview(d, tr, p, pv, acc);
+
+            // grouped sub-sections: a faint region with a label tab on its edge
+            for (int g = 0; g < e.groupCount; ++g) {
+                int first = e.gFirst(g);
+                if (pageOfPot(e, first) != p) continue;
+                int s = slotOfPot(e, first);
+                int cnt = std::min(e.gCount(g), 4 - (s % 4));
+                Box c0 = potCell(first);
+                int rad = knobR(c0);
+                int cy = knobCenterY(c0, rad);
+                int top = cy - rad - 10;
+                Box region { c0.x + 2, top, cnt * c0.w - 4, cy + rad + (rad >= 20 ? 32 : 26) - top };
+                rfill(d, region, 10, Color { 255, 255, 255, 4 });
+                rstroke(d, region, 10, alphaC(acc, 38));
+                int pw = textW(e.gName(g), 8, true) + 14;
+                Box tab { region.x + 10, region.y - 7, pw, 14 };
+                rfill(d, tab, 6, Theme::card);
+                text(d, e.gName(g), tab.x + 7, tab.y + 3, 8, alphaC(acc, 240), false, true);
+            }
+
+            for (int s = 0; s < 8; ++s) {
+                int pot = pg.pots[s];
+                Box c = potCell(pot);
+                int rad = knobR(c);
+                int cx = c.x + c.w / 2;
+                int cy = knobCenterY(c, rad);
+                char val[32] = { 0 };
+                potValue(tr, pot, val, sizeof(val));
+                bool hot = (hoverPot == pot);
+                drawKnob(d, cx, cy, rad, potNorm(tr, pot), potDefaultNorm(tr, pot), acc, potCentered(tr, pot),
+                    potLabel(tr, pot), val, hot);
+                if (tr.type == ENGINE_KICK && pot == 5) waveRing(d, cx, cy, rad, potNorm(tr, pot), acc);
+                if (tr.type == ENGINE_ACID && pot == 2) waveRing(d, cx, cy, rad, potNorm(tr, pot), acc);
+            }
+        }
+    }
+
+    // Preview curve in a card header. Driven by the live parameter values so
+    // it reacts while a knob is turned.
+    void drawPreview(Draw& d, Track& tr, int page, Box r, Color acc)
+    {
+        fill(d, r, alphaC(Theme::bg, 170));
+        hline(d, r.x, r.y + r.h - 3, r.w, alphaC(Theme::text, 14));
+        for (int k = 1; k < 3; ++k) {
+            int x = r.x + r.w * k / 3;
+            vline(d, x, r.y, r.h - 3, alphaC(Theme::text, 9));
+        }
+        int n = std::clamp(r.w, 8, 260);
+        float base = r.y + r.h * 0.78f;
+        float amp = r.h * 0.60f;
+
+        auto plot = [&](auto fn, Color c) {
+            int py = (int)base;
+            for (int i = 0; i < n; ++i) {
+                float t = n > 1 ? i / (float)(n - 1) : 0.0f;
+                float v = std::clamp(fn(t), -1.0f, 1.0f);
+                int y = (int)(base - v * amp);
+                if (i) d.line({ r.x + i - 1, py }, { r.x + i, y }, { c });
+                py = y;
+            }
+            py = (int)base;
+            for (int i = 0; i < n; i += 2) {
+                float t = n > 1 ? i / (float)(n - 1) : 0.0f;
+                float v = std::clamp(fn(t), 0.0f, 1.0f);
+                int y = (int)(base - v * amp);
+                if (y < (int)base) d.line({ r.x + i, (int)base }, { r.x + i, y }, { alphaC(c, 22) });
+            }
         };
-        for (auto p : paths)
-            if (font.loadFromFile(p)) break;
-        // A real bold face instead of sf::Text::Bold: SFML fakes bold by
-        // emboldening the glyph outline at raster time, which smears small text.
-        const char* boldPaths[] = {
-            "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
-            "../../../draw/fonts/Roboto-Bold.ttf", "../../draw/fonts/Roboto-Bold.ttf",
-            "../draw/fonts/Roboto-Bold.ttf", "draw/fonts/Roboto-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        };
-        for (auto p : boldPaths)
-            if (fontBold.loadFromFile(p)) { haveBold = true; break; }
-    }
+        auto P = [&](int pot) { return potNorm(tr, pot); };
 
-    void label(sf::RenderTarget& t, const std::string& s, float x, float y, int size, sf::Color c,
-        bool center = false, bool bold = false, float spacing = 1.0f)
-    {
-        bool realBold = bold && haveBold;
-        sf::Text txt(s, realBold ? fontBold : font, size);
-        txt.setFillColor(c);
-        txt.setLetterSpacing(spacing);
-        if (bold && !realBold) txt.setStyle(sf::Text::Bold);
-        auto b = txt.getLocalBounds();
-        txt.setOrigin(center ? b.left + b.width * 0.5f : b.left, b.top);
-        txt.setPosition(std::round(x), std::round(y));
-        t.draw(txt);
-    }
-
-    void labelR(sf::RenderTarget& t, const std::string& s, float rightX, float y, int size, sf::Color c,
-        bool bold = false, float spacing = 1.0f)
-    {
-        bool realBold = bold && haveBold;
-        sf::Text txt(s, realBold ? fontBold : font, size);
-        txt.setFillColor(c);
-        txt.setLetterSpacing(spacing);
-        if (bold && !realBold) txt.setStyle(sf::Text::Bold);
-        auto b = txt.getLocalBounds();
-        txt.setOrigin(b.left + b.width, b.top);
-        txt.setPosition(std::round(rightX), std::round(y));
-        t.draw(txt);
-    }
-
-    void rrect(sf::RenderTarget& t, sf::FloatRect r, float rad, sf::Color fill, sf::Color line = sf::Color::Transparent)
-    {
-        sf::ConvexShape s;
-        const int seg = 6;
-        s.setPointCount(4 * (seg + 1));
-        const float cx[4] = { r.left + r.width - rad, r.left + r.width - rad, r.left + rad, r.left + rad };
-        const float cy[4] = { r.top + rad, r.top + r.height - rad, r.top + r.height - rad, r.top + rad };
-        int k = 0;
-        for (int c = 0; c < 4; ++c)
-            for (int i = 0; i <= seg; ++i) {
-                float a = ((float)c * 90.0f + (float)i * 90.0f / seg) * 3.14159265f / 180.0f;
-                s.setPoint(k++, { cx[c] + rad * std::cos(a - 1.5707963f), cy[c] + rad * std::sin(a - 1.5707963f) });
+        if (tr.type == ENGINE_KICK) {
+            if (page == 0) {
+                float decay = 0.10f + P(0) * 0.9f;
+                float wave = P(5), drop = P(2);
+                plot([=](float t) {
+                    float env = std::exp(-t / decay * 2.6f);
+                    float ph = t * 6.2831853f * (2.0f + wave * 4.0f) * 2.0f;
+                    float s = std::sin(ph);
+                    if (wave > 0.55f) s = std::tanh(s * 2.0f);
+                    return env * s * (0.7f + 0.3f * drop);
+                }, acc);
+            } else if (page == 1) {
+                float cut = P(12) * 2 - 1, reso = P(13);
+                plot([=](float t) {
+                    float x = t * 6.0f - 3.0f;
+                    float f = 1.0f / (1.0f + std::exp((x - cut * 2.4f) * 4.0f));
+                    float peak = reso * std::exp(-(x - cut * 2.4f) * (x - cut * 2.4f) * 5.0f);
+                    return f + peak * 0.8f;
+                }, acc);
+            } else if (page == 2) {
+                float drive = 1.0f + P(16) * 14.0f;
+                plot([=](float t) { float x = t * 2 - 1; return std::tanh(x * drive) / std::tanh(drive); }, acc);
+            } else {
+                float click = P(28);
+                plot([=](float t) { return std::exp(-t * (14.0f - click * 8.0f)) + 0.25f * std::sin(t * 50.0f) * click; }, acc);
             }
-        s.setFillColor(fill);
-        if (line.a) {
-            s.setOutlineColor(line);
-            s.setOutlineThickness(-1.0f);
-        }
-        t.draw(s);
-    }
-
-    void disc(sf::RenderTarget& t, float x, float y, float r, sf::Color c)
-    {
-        sf::CircleShape s(r, 32);
-        s.setOrigin(r, r);
-        s.setPosition(x, y);
-        s.setFillColor(c);
-        t.draw(s);
-    }
-
-    // degrees, 0 = up, clockwise
-    void arc(sf::RenderTarget& t, float cx, float cy, float r, float thick, float a0, float a1, sf::Color c, bool caps = true)
-    {
-        if (a1 < a0) std::swap(a0, a1);
-        if (a1 - a0 < 0.01f) return;
-        int n = std::max(2, (int)((a1 - a0) / 4.0f) + 1);
-        sf::VertexArray va(sf::TriangleStrip, 2 * (n + 1));
-        for (int i = 0; i <= n; ++i) {
-            float a = (a0 + (a1 - a0) * i / n) * 3.14159265f / 180.0f;
-            float s = std::sin(a), co = std::cos(a);
-            va[2 * i] = sf::Vertex({ cx + (r + thick * 0.5f) * s, cy - (r + thick * 0.5f) * co }, c);
-            va[2 * i + 1] = sf::Vertex({ cx + (r - thick * 0.5f) * s, cy - (r - thick * 0.5f) * co }, c);
-        }
-        t.draw(va);
-        if (caps) {
-            for (float a : { a0, a1 }) {
-                float rad = a * 3.14159265f / 180.0f;
-                disc(t, cx + r * std::sin(rad), cy - r * std::cos(rad), thick * 0.5f, c);
+        } else if (tr.type == ENGINE_ACID) {
+            if (page == 0) {
+                float wave = P(2);
+                plot([=](float t) {
+                    float ph = t * 6.2831853f * 2.0f;
+                    float s = std::sin(ph);
+                    if (wave > 0.33f) s = (2.0f / 3.14159f) * std::asin(std::sin(ph));
+                    if (wave > 0.66f) s = std::tanh(s * 3.0f);
+                    return s;
+                }, acc);
+            } else if (page == 1) {
+                float dcy = 0.15f + P(16) * 0.85f;
+                plot([=](float t) { return std::exp(-t / dcy * 2.5f) * (0.6f + 0.4f * P(20)); }, acc);
+            } else if (page == 2) {
+                float cut = P(8) * 2 - 1, reso = P(9);
+                plot([=](float t) {
+                    float x = t * 6.0f - 3.0f;
+                    float f = 1.0f / (1.0f + std::exp((x - cut * 2.4f) * 4.0f));
+                    float peak = reso * std::exp(-(x - cut * 2.4f) * (x - cut * 2.4f) * 5.0f);
+                    return f + peak * 0.8f;
+                }, acc);
+            } else {
+                float time = 0.12f + P(26) * 0.4f, fb = P(27), lvl = P(28);
+                plot([=](float t) {
+                    float v = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        float d = t - k * time;
+                        if (d > 0) v += std::exp(-d * 9.0f) * std::pow(fb, k) * (k % 2 ? -1 : 1);
+                    }
+                    return v * (0.4f + 0.6f * lvl);
+                }, acc);
+            }
+        } else {
+            if (page == 0) {
+                int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+                d.line({ cx - 20, cy + 9 }, { cx - 4, cy - 7 }, { alphaC(acc, 150) });
+                d.line({ cx - 4, cy - 7 }, { cx + 10, cy - 7 }, { alphaC(acc, 150) });
+                d.filledCircle({ cx - 22, cy + 10 }, 4, { Theme::pink });
+                d.filledCircle({ cx + 12, cy - 8 }, 4, { Theme::cyan });
+                d.filledCircle({ cx + 2, cy + 10 }, 4, { Theme::amber });
+            } else if (page == 1) {
+                float dcy = 0.15f + P(17) * 0.85f;
+                plot([=](float t) { return std::exp(-t / dcy * 2.5f) * (0.55f + 0.45f * P(18)); }, acc);
+            } else if (page == 2) {
+                float dec = 0.15f + P(10) * 0.85f;
+                plot([=](float t) { return std::exp(-t / dec * 2.5f) * (0.6f + 0.4f * P(14)); }, acc);
+            } else {
+                float cut = P(20) * 2 - 1;
+                plot([=](float t) {
+                    float x = t * 6.0f - 3.0f;
+                    return 1.0f / (1.0f + std::exp((x - cut * 2.4f) * 4.0f));
+                }, acc);
             }
         }
     }
 
-    // ---- instrument panel mapping
-
-    template <typename UI>
-    struct PanelBox {
-        float scale, ox, oy, vw, vh, cw, ch;
-    };
-
-    template <typename UI>
-    PanelBox<UI> panelBox(UI& ui)
+    // ------------------------------------------------------------ live visual
+    void drawTapeWave(Draw& d, Track& tr, Box r, Color c)
     {
-        PanelBox<UI> b;
-        ui.setWideLayout(layout.wide, layout.panel.width - 24.0f);
-        b.cw = ui.panelWidth();
-        b.ch = ui.panelHeight();
-        // never upscale the panel: 1:1 pixels keeps the knob labels crisp
-        b.scale = std::min({ 1.0f, layout.panel.width / b.cw, (layout.panel.height - 12.0f) / b.ch });
-        // Snap the displayed panel to whole pixels. A fractional destination
-        // size or a half-pixel sprite offset makes SFML resample the panel
-        // texture, which softens every label drawn inside it.
-        b.vw = std::floor(b.cw * b.scale);
-        b.vh = std::floor(b.ch * b.scale);
-        b.ox = std::round(layout.panel.left + (layout.panel.width - b.vw) * 0.5f);
-        // the knobs sit right above the sequencer; the tape strip takes the
-        // leftover height at the top of the panel
-        b.oy = std::round(layout.panel.top + layout.panel.height - b.vh - 6.0f);
-        return b;
-    }
-
-    template <typename UI>
-    bool mapPanelCoords(UI& ui, sf::Vector2f p, sf::Vector2f& out)
-    {
-        PanelBox<UI> b = panelBox(ui);
-        sf::FloatRect box { b.ox, b.oy, b.vw, b.vh };
-        if (!box.contains(p)) return false;
-        out = { (p.x - b.ox) / b.scale, UI::PANEL_TOP + (p.y - b.oy) / b.scale };
-        return true;
-    }
-
-    bool toPanel(Track& tr, sf::Vector2f p, sf::Vector2f& out)
-    {
-        if (tr.type == ENGINE_KICK) return mapPanelCoords(*tr.kickUi, p, out);
-        if (tr.type == ENGINE_ACID) return mapPanelCoords(*tr.acidUi, p, out);
-        return mapPanelCoords(*tr.fm4Ui, p, out);
-    }
-
-    // Same mapping without the bounds check, so a knob drag keeps tracking
-    // when the pointer leaves the panel area.
-    template <typename UI>
-    sf::Vector2f panelPoint(UI& ui, sf::Vector2f p)
-    {
-        PanelBox<UI> b = panelBox(ui);
-        return { (p.x - b.ox) / b.scale, UI::PANEL_TOP + (p.y - b.oy) / b.scale };
-    }
-
-    sf::Vector2f toPanelRaw(Track& tr, sf::Vector2f p)
-    {
-        if (tr.type == ENGINE_KICK) return panelPoint(*tr.kickUi, p);
-        if (tr.type == ENGINE_ACID) return panelPoint(*tr.acidUi, p);
-        return panelPoint(*tr.fm4Ui, p);
-    }
-
-    template <typename UI>
-    void drawPanelView(sf::RenderTarget& t, UI& panelUi, sf::Vector2f mouse, int key)
-    {
-        PanelBox<UI> b = panelBox(panelUi);
-        sf::Vector2f q;
-        bool inside = mapPanelCoords(panelUi, mouse, q);
-        sf::Vector2f pm = inside ? q : sf::Vector2f(-10000, -10000);
-
-        unsigned w = (unsigned)std::ceil(b.vw);
-        unsigned h = (unsigned)std::ceil(b.vh);
-        bool resized = (w != panelRTW || h != panelRTH);
-        if (resized) {
-            if (!panelRT.create(w, h)) return;
-            panelRTW = w;
-            panelRTH = h;
-            panelRTValid = false;
-        }
-        panelRTFrame++;
-        bool hoverChanged = (pm.x != panelRTMouse.x || pm.y != panelRTMouse.y);
-        // repaint on change while anything is moving; otherwise the panel is
-        // static, so a rare refresh is enough (CPU/fps text lives elsewhere)
-        bool animating = transportPlaying.load();
-        if (!animating) {
-            for (auto& tp : tracks) {
-                if (tp->meter.load() > 0.02f) { animating = true; break; }
-            }
-        }
-        int refresh = animating ? 3 : 60;
-        if (panelDirty || !panelRTValid || resized || key != panelRTKey || hoverChanged || panelRTFrame >= refresh) {
-            panelRTFrame = 0;
-            panelRTKey = key;
-            panelRTMouse = pm;
-            panelDirty = false;
-            panelRT.setView(sf::View(sf::FloatRect(0, UI::PANEL_TOP, b.cw, b.ch)));
-            panelUi.draw(panelRT, pm);
-            panelRT.display();
-            panelRTValid = true;
-        }
-
-        sf::Sprite sp(panelRT.getTexture());
-        sp.setPosition(b.ox, b.oy);
-        sp.setScale(b.vw / (float)panelRTW, b.vh / (float)panelRTH);
-        t.draw(sp);
-    }
-
-    void drawInstrument(sf::RenderTarget& t, Track& tr, sf::Vector2f mouse)
-    {
-        int key = tr.index * ENGINE_COUNT + tr.type;
-        if (tr.type == ENGINE_KICK) drawPanelView(t, *tr.kickUi, mouse, key);
-        else if (tr.type == ENGINE_ACID) drawPanelView(t, *tr.acidUi, mouse, key);
-        else drawPanelView(t, *tr.fm4Ui, mouse, key);
-    }
-
-    void drawMasterView(sf::RenderTarget& t, sf::Vector2f mouse)
-    {
-        // The master view owns the whole content area (no sequencer below it).
-        sf::FloatRect area { layout.sidebar.width, 0, layout.W - layout.sidebar.width, layout.H };
-        masterAnim += 0.02f;
-
-        // header
-        label(t, "MASTER", area.left + 36, area.top + 26, 24, Theme::text, false, true, 0.6f);
-        label(t, "master bus  -  volume, delay, reverb", area.left + 38, area.top + 58, 9, Theme::muted, false, false, 0.8f);
-        rrect(t, { area.left + 36, area.top + 80, 44, 2 }, 1, Theme::accent);
-
-        const sf::Color delayCol(255, 176, 64);
-        const sf::Color reverbCol(172, 128, 255);
-
-        // three balanced cards, centred in the remaining height
-        float gap = 20.0f;
-        float margin = 36.0f;
-        float avail = area.width - 2 * margin;
-        float cardW = std::clamp((avail - 2 * gap) / 3.0f, 220.0f, 400.0f);
-        float totalW = cardW * 3 + gap * 2;
-        float left = area.left + (area.width - totalW) * 0.5f;
-        float contentTop = area.top + 110.0f;
-        float contentBottom = area.top + area.height - 36.0f;
-        float cardH = std::clamp(area.height * 0.38f, 340.0f, 400.0f);
-        cardH = std::min(cardH, contentBottom - contentTop);
-        float top = contentTop + std::max(0.0f, (contentBottom - contentTop - cardH) * 0.5f);
-
-        sf::FloatRect cards[3];
-        for (int i = 0; i < 3; ++i)
-            cards[i] = { left + i * (cardW + gap), top, cardW, cardH };
-
-        auto card = [&](int i, const char* title, const char* sub, sf::Color col) {
-            sf::FloatRect& c = cards[i];
-            rrect(t, c, 12.0f, Theme::card, Theme::cardLine);
-            rrect(t, { c.left + 16, c.top, c.width - 32, 3 }, 1.5f, alpha(col, 150));
-            label(t, title, c.left + 20, c.top + 16, 11, col, false, true, 1.6f);
-            label(t, sub, c.left + 20, c.top + 34, 8, Theme::muted, false, false, 0.6f);
-            rrect(t, { c.left + 20, c.top + 56, c.width - 40, 1 }, 0, Theme::cardLine);
-        };
-
-        // Same knob as the instrument panels: disc, sweep arc, cap and pointer.
-        auto knob = [&](int idx, float cx, float cy, const char* name, sf::Color col) {
-            const float R = 27.0f;
-            masterPanelFxRect[idx] = { cx - 40, cy - 40, 80, 80 };
-            bool hot = masterPanelFxRect[idx].contains(mouse);
-            float v = fxParam(idx).load();
-            auto angle = [](float x) { return -135.0f + 270.0f * x; };
-
-            disc(t, cx, cy, 36.0f, sf::Color(20, 22, 28));
-            arc(t, cx, cy, R, 5.0f, -135.0f, 135.0f, Theme::track);
-
-            float to = angle(v);
-            if (std::abs(to + 135.0f) > 0.5f) {
-                arc(t, cx, cy, R, hot ? 13.0f : 10.0f, -135.0f, to, alpha(col, hot ? 80 : 36), false);
-                arc(t, cx, cy, R, 5.0f, -135.0f, to, col);
-            }
-            disc(t, cx, cy, 19.0f, hot ? sf::Color(52, 56, 70) : Theme::cardLine);
-            disc(t, cx, cy, 18.0f, Theme::cap);
-
-            float a = to * 3.14159265f / 180.0f;
-            sf::VertexArray ind(sf::Lines, 2);
-            ind[0] = sf::Vertex({ cx + 7.0f * std::sin(a), cy - 7.0f * std::cos(a) }, Theme::text);
-            ind[1] = sf::Vertex({ cx + 16.0f * std::sin(a), cy - 16.0f * std::cos(a) }, Theme::text);
-            t.draw(ind);
-            disc(t, cx + 16.0f * std::sin(a), cy - 16.0f * std::cos(a), 1.6f, hot ? col : Theme::text);
-
-            label(t, name, cx, cy + 43.0f, 12, hot ? Theme::text : sf::Color(176, 181, 196), true, false, 0.6f);
-            char vbuf[16];
-            snprintf(vbuf, sizeof(vbuf), "%.0f%%", v * 100.0f);
-            label(t, vbuf, cx, cy + 57.0f, 11, hot ? col : Theme::muted, true, hot, 0.4f);
-        };
-
-        auto hash01 = [](int n) {
-            float x = std::sin(n * 12.9898f + 4.1414f) * 43758.5453f;
-            return x - std::floor(x);
-        };
-
-        // ---- output
-        card(0, "OUTPUT", "master level", Theme::accent);
-        {
-            sf::FloatRect& c = cards[0];
-            float mv = masterVolume.load();
-            char pct[16];
-            snprintf(pct, sizeof(pct), "%d%%", (int)std::round(mv * 100));
-            label(t, pct, c.left + 20, c.top + 76, 34, Theme::text, false, true, 0.4f);
-            label(t, "MASTER VOLUME", c.left + 20, c.top + 122, 8, Theme::muted, false, true, 1.4f);
-
-            masterPanelVolRect = { c.left + 20, c.top + 146, c.width - 40, 10 };
-            rrect(t, masterPanelVolRect, 5.0f, Theme::cell);
-            rrect(t, { masterPanelVolRect.left, masterPanelVolRect.top, masterPanelVolRect.width * mv, masterPanelVolRect.height }, 5.0f, Theme::accent);
-
-            label(t, "OUTPUT", c.left + 20, c.top + 190, 8, Theme::muted, false, true, 1.4f);
-            masterPanelMeterRect = { c.left + 20, c.top + 210, c.width - 40, 12 };
-            rrect(t, masterPanelMeterRect, 6.0f, Theme::cell);
-            float lvl = std::clamp(masterMeter.load() * 0.82f, 0.0f, 1.0f);
-            if (lvl > 0.01f) {
-                sf::Color mc = lvl > 0.92f ? sf::Color(255, 86, 98) : (lvl > 0.7f ? sf::Color(255, 200, 60) : Theme::accent);
-                rrect(t, { masterPanelMeterRect.left, masterPanelMeterRect.top, masterPanelMeterRect.width * lvl, masterPanelMeterRect.height }, 6.0f, mc);
-            }
-        }
-
-        // ---- delay: an echo train whose spacing follows TIME, whose tail
-        // follows FDBK and whose height follows LEVEL
-        card(1, "DELAY", "master send effect", delayCol);
-        {
-            sf::FloatRect& c = cards[1];
-            sf::FloatRect v { c.left + 20, c.top + 80, c.width - 40, 96 };
-            float baseY = v.top + v.height * 0.80f;
-            float time = fxDelayTime.load();
-            float fb = fxDelayFeedback.load();
-            float level = fxDelayLevel.load();
-            int taps = 4 + (int)std::round(time * 6.0f);
-            float step = v.width / (taps + 1);
-            float maxH = v.height * 0.82f * (0.35f + 0.65f * level);
-            int phase = taps > 0 ? (int)(masterAnim * (2.0f + 6.0f * time)) % taps : 0;
-
-            label(t, "ECHO TAPS", v.left, c.top + 62, 7, Theme::faint, false, true, 1.2f);
-            rrect(t, { v.left, baseY, v.width, 1 }, 0, sf::Color(255, 255, 255, 12));
-            for (int i = 0; i < taps; ++i) {
-                float decay = std::pow(std::max(0.05f, fb), i * 0.85f);
-                float h = maxH * decay;
-                float x = v.left + step * (i + 0.7f);
-                bool hi = (i == phase);
-                sf::Color col = hi ? sf::Color(255, 220, 150) : delayCol;
-                if (hi) rrect(t, { x - 8, baseY - h - 3, 16, h + 6 }, 7.0f, alpha(delayCol, 26));
-                rrect(t, { x - 2.5f, baseY - h, 5, h }, 2.5f, alpha(col, (int)(60 + 175 * decay)));
-                disc(t, x, baseY - h, hi ? 4.0f : 2.4f, alpha(col, (int)(90 + 160 * decay)));
-            }
-        }
-
-        // ---- reverb: a diffuse decaying cloud, denser and longer with SIZE
-        card(2, "REVERB", "master send effect", reverbCol);
-        {
-            sf::FloatRect& c = cards[2];
-            sf::FloatRect v { c.left + 20, c.top + 80, c.width - 40, 96 };
-            float baseY = v.top + v.height * 0.80f;
-            float size = fxReverbSize.load();
-            float level = fxReverbLevel.load();
-            float maxH = v.height * 0.82f * (0.35f + 0.65f * level);
-            int bars = std::max(28, (int)v.width / 3);
-
-            label(t, "DIFFUSE TAIL", v.left, c.top + 62, 7, Theme::faint, false, true, 1.2f);
-            rrect(t, { v.left, baseY, v.width, 1 }, 0, sf::Color(255, 255, 255, 12));
-            for (int i = 0; i < bars; ++i) {
-                float u = bars > 1 ? i / (float)(bars - 1) : 0.0f;
-                float env = std::exp(-u * (1.0f + (1.0f - size) * 5.5f));
-                float rnd = hash01(i * 17 + 3);
-                float shimmer = 0.78f + 0.22f * std::sin(masterAnim * 1.7f + i * 0.55f);
-                float h = maxH * env * (0.30f + 0.70f * rnd) * shimmer;
-                float x = v.left + i * (v.width / std::max(1, bars - 1));
-                rrect(t, { x - 2.0f, baseY - h - 2, 4, h + 4 }, 2.0f, alpha(reverbCol, (int)(12 + 38 * env)));
-                rrect(t, { x - 0.75f, baseY - h, 1.5f, h }, 0.75f, alpha(reverbCol, (int)(35 + 170 * env)));
-                if (rnd > 0.90f) disc(t, x, baseY - h, 1.5f, alpha(reverbCol, (int)(80 + 150 * env)));
-            }
-        }
-
-        // ---- knobs
-        {
-            float cy = cards[1].top + cards[1].height * 0.70f;
-            float step = cards[1].width / 3.0f;
-            knob(0, cards[1].left + step * 0.5f, cy, "TIME", delayCol);
-            knob(1, cards[1].left + step * 1.5f, cy, "FDBK", delayCol);
-            knob(2, cards[1].left + step * 2.5f, cy, "LEVEL", delayCol);
-
-            float ry = cards[2].top + cards[2].height * 0.70f;
-            knob(3, cards[2].left + cards[2].width * 0.30f, ry, "SIZE", reverbCol);
-            knob(4, cards[2].left + cards[2].width * 0.70f, ry, "LEVEL", reverbCol);
-        }
-
-        label(t, "click a knob or scroll to adjust  -  master volume is also on the sidebar strip", area.left + 38,
-            area.top + area.height - 26, 8, Theme::faint, false, false, 0.6f);
-    }
-
-    void masterPanelPressed(sf::Vector2f p, sf::Mouse::Button button, bool shift)
-    {
-        if (masterPanelVolRect.contains(p)) {
-            float tv = std::clamp((p.x - masterPanelVolRect.left) / masterPanelVolRect.width, 0.0f, 1.0f);
-            masterVolume = tv;
-            dragMasterPanelVol = true;
-            return;
-        }
-        for (int i = 0; i < FX_KNOBS; ++i) {
-            if (masterPanelFxRect[i].contains(p)) {
-                dragFx = (FxKnob)(FxDelayTime + i);
-                dragFxStart = fxParam(i).load();
-                dragFxY = p.y;
-                return;
-            }
-        }
-        (void)button; (void)shift;
-    }
-
-    void masterPanelVolDrag(sf::Vector2f p)
-    {
-        float tv = std::clamp((p.x - masterPanelVolRect.left) / masterPanelVolRect.width, 0.0f, 1.0f);
-        masterVolume = tv;
-    }
-
-    void masterPanelWheel(sf::Vector2f p, float delta, bool shift)
-    {
-        if (masterPanelVolRect.contains(p)) {
-            masterVolume = std::clamp(masterVolume.load() + (delta > 0 ? 0.03f : -0.03f) * (shift ? 5.0f : 1.0f), 0.0f, 1.0f);
-            return;
-        }
-        for (int i = 0; i < FX_KNOBS; ++i) {
-            if (masterPanelFxRect[i].contains(p)) {
-                float v = fxParam(i).load();
-                fxParam(i) = std::clamp(v + (delta > 0 ? 0.03f : -0.03f) * (shift ? 4.0f : 1.0f), 0.0f, 1.0f);
-                return;
-            }
-        }
-    }
-
-    void panelMousePressed(Track& tr, sf::Vector2f q, sf::Mouse::Button b, bool shift)
-    {
-        if (tr.type == ENGINE_KICK) tr.kickUi->mousePressed(q, b, shift);
-        else if (tr.type == ENGINE_ACID) tr.acidUi->mousePressed(q, b, shift);
-        else tr.fm4Ui->mousePressed(q, b, shift);
-    }
-
-    void panelMouseMoved(Track& tr, sf::Vector2f q, bool shift)
-    {
-        if (tr.type == ENGINE_KICK) tr.kickUi->mouseMoved(q, shift);
-        else if (tr.type == ENGINE_ACID) tr.acidUi->mouseMoved(q, shift);
-        else tr.fm4Ui->mouseMoved(q, shift);
-    }
-
-    void panelWheel(Track& tr, sf::Vector2f q, float delta, bool shift)
-    {
-        if (tr.type == ENGINE_KICK) tr.kickUi->wheel(q, delta, shift);
-        else if (tr.type == ENGINE_ACID) tr.acidUi->wheel(q, delta, shift);
-        else tr.fm4Ui->wheel(q, delta, shift);
-    }
-
-    void panelKey(Track& tr, sf::Keyboard::Key k)
-    {
-        if (tr.type == ENGINE_KICK) tr.kickUi->key(k);
-        else if (tr.type == ENGINE_ACID) tr.acidUi->key(k);
-        else tr.fm4Ui->key(k);
-    }
-
-    // The knobs are pinned to the bottom of the panel area, so the sequencer
-    // starts right below them. The height that leaves on top is a minimal,
-    // frameless tape of the last 30 seconds of the selected track output.
-    void drawTape(sf::RenderTarget& t, Track& tr)
-    {
-        float contentTop;
-        if (tr.type == ENGINE_KICK) contentTop = panelBox(*tr.kickUi).oy;
-        else if (tr.type == ENGINE_ACID) contentTop = panelBox(*tr.acidUi).oy;
-        else contentTop = panelBox(*tr.fm4Ui).oy;
-
-        float top = layout.panel.top + 8.0f;
-        float h = contentTop - 8.0f - top;
-        if (h < 40.0f) return;
-
-        float fade = tr.tapeFade.load();
-        if (fade < 0.005f) return;
-
-        sf::FloatRect r { layout.panel.left + 24, top, layout.panel.width - 48, h };
-
-        // a 5 s ruler and the zero line: no card, no frame
-        for (int i = 1; i < 6; ++i)
-            rrect(t, { r.left + r.width * i / 6.0f, r.top + 4.0f, 1, r.height - 8.0f }, 0, sf::Color(255, 255, 255, (sf::Uint8)(7 * fade)));
-        float mid = r.top + r.height * 0.56f;
-        rrect(t, { r.left, mid, r.width, 1 }, 0, sf::Color(255, 255, 255, (sf::Uint8)(14 * fade)));
-
-        // min/max envelope over the whole tape, oldest on the left
-        int cols = std::max(32, (int)r.width);
-        float amp = std::min(std::max(6.0f, r.height * 0.36f), 130.0f);
-        tapeRibbon.setPrimitiveType(sf::TriangleStrip);
-        tapeRibbon.clear();
+        if (r.w <= 4 || r.h <= 4) return;
+        hline(d, r.x, r.y + r.h / 2, r.w, alphaC(Theme::faint, 60));
+        int cols = r.w;
+        float mid = r.y + r.h * 0.55f;
+        float amp = std::max(4.0f, r.h * 0.38f);
         for (int i = 0; i < cols; ++i) {
             int a = (int)((long long)i * TAPE_BUCKETS / cols);
             int z = (int)((long long)(i + 1) * TAPE_BUCKETS / cols);
@@ -1769,301 +1587,1311 @@ private:
                 lo = std::min(lo, tr.tapeLo[q]);
                 hi = std::max(hi, tr.tapeHi[q]);
             }
-            sf::Color c = tr.color;
-            c.a = (sf::Uint8)(130 * fade);
-            float x = r.left + i;
-            tapeRibbon.append(sf::Vertex({ x, mid - std::clamp(hi, -1.5f, 1.5f) * amp }, c));
-            tapeRibbon.append(sf::Vertex({ x, mid - std::clamp(lo, -1.5f, 1.5f) * amp }, c));
+            int y0 = (int)(mid - std::clamp(hi, -1.5f, 1.5f) * amp);
+            int y1 = (int)(mid - std::clamp(lo, -1.5f, 1.5f) * amp);
+            if (y0 == y1) y1 = y0 + 1;
+            d.line({ r.x + i, y0 }, { r.x + i, y1 }, { alphaC(c, 190) });
         }
-        t.draw(tapeRibbon);
-
-        sf::Color lc = Theme::muted; lc.a = (sf::Uint8)(lc.a * fade);
-        sf::Color rc = Theme::faint; rc.a = (sf::Uint8)(rc.a * fade);
-        label(t, std::string(engineName(tr.type)) + "  OUTPUT", r.left, r.top, 8, lc, false, true, 1.6f);
-        labelR(t, "30 s tape", r.left + r.width, r.top, 7, rc, false, 0.8f);
     }
 
-    // ---------------------------------------------------------------- top bar
-    // On wide screens the transport sits in the middle of the bar and the
-    // master section is pinned to the right edge; on narrow screens the whole
-    // strip is packed from the left so nothing collides.
-    float transportBase() const { return layout.wide ? layout.W * 0.5f - 103.0f : 718.0f; }
-    sf::FloatRect trackTab(int i) const { return { 146.0f + i * 70.0f, 8.0f, 66.0f, 36.0f }; }
-    sf::FloatRect playBtn() const { return { transportBase(), 8.0f, 54.0f, 36.0f }; }
-    sf::FloatRect bpmMinus() const { return { transportBase() + 70.0f, 8.0f, 30.0f, 36.0f }; }
-    sf::FloatRect bpmBox() const { return { transportBase() + 104.0f, 8.0f, 76.0f, 36.0f }; }
-    sf::FloatRect bpmPlus() const { return { transportBase() + 184.0f, 8.0f, 30.0f, 36.0f }; }
-    sf::FloatRect masterBox() const { return { layout.wide ? layout.W - 314.0f : 954.0f, 8.0f, 168.0f, 36.0f }; }
-    sf::FloatRect meterBox() const { return { masterBox().left + 180.0f, 8.0f, 118.0f, 36.0f }; }
-
-    // ---------------------------------------------------------------- sidebar (track list + transport + master FX)
-    void drawSidebar(sf::RenderTarget& t, sf::Vector2f mouse)
+    void drawRingWave(Draw& d, Track& tr, Box r, Color c)
     {
-        float x = layout.sidebar.left;
-        float w = layout.sidebar.width;
-        float H = layout.H;
-        rrect(t, layout.sidebar, 0, sf::Color(14, 16, 21));
-        sf::RectangleShape edge({ 1, H });
-        edge.setPosition(w - 1, 0);
-        edge.setFillColor(Theme::cardLine);
-        t.draw(edge);
-
-        // title
-        label(t, "zic", x + 12, 12, 20, Theme::text, false, true, 0.4f);
-        label(t, "Studio", x + 44, 12, 20, Theme::accent, false, true, 0.4f);
-        auto loadCol = [](float lvl) {
-            return lvl > 0.85f ? sf::Color(255, 86, 98)
-                 : (lvl > 0.6f ? sf::Color(255, 200, 60) : Theme::accent);
-        };
-
-        // system monitor card: process CPU + fps
-        cpuRect = { x + 12, 36, w - 24, 58 };
-        rrect(t, cpuRect, 6.0f, Theme::card, Theme::cardLine);
-        bool cpuHot = cpuRect.contains(mouse);
-        label(t, "SYSTEM", cpuRect.left + 8, cpuRect.top + 4, 9, Theme::faint, false, false, 1.6f);
-        label(t, "PROC", cpuRect.left + 8, cpuRect.top + 20, 9, Theme::muted, false, true, 0.8f);
-        char cpubuf[16];
-        snprintf(cpubuf, sizeof(cpubuf), "%.0f%%", cpuUsage.load());
-        label(t, cpubuf, cpuRect.left + 44, cpuRect.top + 14, 15, Theme::text, false, true, 0.2f);
-        char fpsbuf[16];
-        snprintf(fpsbuf, sizeof(fpsbuf), "%.0f fps", uiFps.load());
-        labelR(t, fpsbuf, cpuRect.left + cpuRect.width - 8, cpuRect.top + 10, 9, Theme::muted);
-        float cpuLvl = std::clamp(cpuUsage.load() / 100.0f, 0.0f, 1.0f);
-        sf::FloatRect cpuBar { cpuRect.left + 8, cpuRect.top + 42, cpuRect.width - 16, 7 };
-        rrect(t, cpuBar, 3.0f, Theme::cell);
-        rrect(t, { cpuBar.left, cpuBar.top, cpuBar.width * cpuLvl, cpuBar.height }, 3.0f, loadCol(cpuLvl));
-        if (cpuHot) labelR(t, "details", cpuRect.left + cpuRect.width - 8, cpuRect.top + 31, 8, Theme::accent);
-
-        // system-wise summary: average load and process RSS
-        float nextY = cpuRect.top + cpuRect.height + 7.0f;
-        char sysbuf[32];
-        snprintf(sysbuf, sizeof(sysbuf), "SYS %.0f%%", sysCpuAvg);
-        label(t, sysbuf, cpuRect.left, nextY, 10, loadCol(std::clamp(sysCpuAvg / 100.0f, 0.0f, 1.0f)), false, true, 0.4f);
-        char rambuf[32];
-        if (procRamMb >= 1024.0f)
-            snprintf(rambuf, sizeof(rambuf), "RAM %.1f GB", procRamMb / 1024.0f);
-        else
-            snprintf(rambuf, sizeof(rambuf), "RAM %.0f MB", procRamMb);
-        labelR(t, rambuf, cpuRect.left + cpuRect.width, nextY, 10, Theme::muted, true, 0.2f);
-        nextY += 16.0f;
-
-        // system-wide per-core load strip: fill the width, max 8 per row
-        if (coreSampled && !coreCpuPct.empty()) {
-            int cores = (int)coreCpuPct.size();
-            char corebuf[32];
-            snprintf(corebuf, sizeof(corebuf), "%d CORES", cores);
-            label(t, corebuf, cpuRect.left, nextY, 9, Theme::faint, false, false, 1.0f);
-            nextY += 14.0f;
-
-            int perRow = std::min(cores, 8);
-            int rows = (cores + perRow - 1) / perRow;
-            const float gap = perRow <= 4 ? 10.0f : 6.0f;
-            const float cellH = 7.0f;
-            const float cellW = (cpuRect.width - gap * (perRow - 1)) / perRow;
-            for (int i = 0; i < cores; ++i) {
-                int row = i / perRow, col = i % perRow;
-                sf::FloatRect r { cpuRect.left + col * (cellW + gap), nextY + row * (cellH + gap), cellW, cellH };
-                rrect(t, r, 3.0f, Theme::cell);
-                float lvl = std::clamp(coreCpuPct[i] / 100.0f, 0.0f, 1.0f);
-                if (lvl > 0.005f)
-                    rrect(t, { r.left, r.top, r.width * lvl, r.height }, 3.0f, loadCol(lvl));
-            }
-            nextY += rows * (cellH + gap) + 4.0f;
+        const float* ring = nullptr;
+        int len = 0, pos = 0;
+        if (tr.type == ENGINE_KICK) { ring = tr.kickCap.ring; len = kick_ui::Capture::RING; pos = tr.kickCap.ringPos; }
+        else if (tr.type == ENGINE_ACID) { ring = tr.acidCap.ring; len = acid_ui::AcidCapture::RING; pos = tr.acidCap.ringPos; }
+        else { ring = tr.fm4Cap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.fm4Cap.ringPos; }
+        if (!ring || r.w <= 4) return;
+        hline(d, r.x, r.y + r.h / 2, r.w, alphaC(Theme::faint, 60));
+        int win = std::min(len, 700);
+        float mid = r.y + r.h / 2;
+        float amp = r.h * 0.42f;
+        int py = (int)mid;
+        for (int i = 0; i < r.w; ++i) {
+            int s = (int)((long long)i * win / r.w);
+            int q = (pos - win + s + len * 2) % len;
+            int y = (int)(mid - std::clamp(ring[q], -1.2f, 1.2f) * amp);
+            if (i) d.line({ r.x + i - 1, py }, { r.x + i, y }, { alphaC(c, 190) });
+            py = y;
         }
-        label(t, "click for thread details", cpuRect.left, nextY, 8, Theme::faint, false, false, 0.4f);
-        nextY += 13.0f;
+    }
 
-        // master strip, just above track 1 and styled like a track row
-        float rowH = 50.0f;
-        float y = nextY + 4.0f;
+    // log-spaced spectrum of the most recent samples (table computed once)
+    void drawSpectrum(Draw& d, Box r, Track& tr, Color c)
+    {
+        constexpr int BINS = 26, WIN = 256;
+        static float tbl[BINS][WIN][2];
+        static bool init = false;
+        if (!init) {
+            init = true;
+            for (int b = 0; b < BINS; ++b) {
+                float f = 60.0f * std::pow(12000.0f / 60.0f, b / (float)(BINS - 1));
+                for (int i = 0; i < WIN; ++i) {
+                    float a = 6.2831853f * f * i / (float)SAMPLE_RATE;
+                    tbl[b][i][0] = std::cos(a);
+                    tbl[b][i][1] = std::sin(a);
+                }
+            }
+        }
+        const float* ring = nullptr;
+        int len = 0, pos = 0;
+        if (tr.type == ENGINE_KICK) { ring = tr.kickCap.ring; len = kick_ui::Capture::RING; pos = tr.kickCap.ringPos; }
+        else if (tr.type == ENGINE_ACID) { ring = tr.acidCap.ring; len = acid_ui::AcidCapture::RING; pos = tr.acidCap.ringPos; }
+        else { ring = tr.fm4Cap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.fm4Cap.ringPos; }
+        if (!ring) return;
+        float mag[BINS];
+        float mx = 0.0001f;
+        for (int b = 0; b < BINS; ++b) {
+            double re = 0, im = 0;
+            for (int i = 0; i < WIN; ++i) {
+                int q = (pos - WIN + i + len * 2) % len;
+                float w = 0.5f - 0.5f * std::cos(6.2831853f * i / (WIN - 1));
+                float v = ring[q] * w;
+                re += v * tbl[b][i][0];
+                im += v * tbl[b][i][1];
+            }
+            mag[b] = (float)std::sqrt(re * re + im * im) / WIN;
+            mx = std::max(mx, mag[b]);
+        }
+        int bw = std::max(2, r.w / BINS - 1);
+        for (int b = 0; b < BINS; ++b) {
+            float lvl = std::clamp(std::sqrt(mag[b] / mx), 0.0f, 1.0f);
+            int h = (int)(lvl * (r.h - 4));
+            int x = r.x + b * (r.w / BINS);
+            fill(d, { x, r.y + r.h - h, bw, h }, alphaC(c, 70 + (int)(150 * lvl)));
+        }
+    }
+
+    void drawFmAlgorithm(Draw& d, Box r, Color acc)
+    {
+        int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        int s = std::clamp((int)std::min(r.w, r.h) / 8, 10, 24);
+        int ax = cx - r.w / 5, ay = cy - r.h / 5;
+        int bx = cx + r.w / 5, by = cy - r.h / 5;
+        int b2x = std::min(r.x + r.w - s - 4, bx + s * 2 + 20), b2y = cy - r.h / 5;
+        int ccx = cx - r.w / 5, ccy = cy + r.h / 5;
+        auto edge = [&](int x0, int y0, int x1, int y1) {
+            d.line({ x0, y0 }, { x1, y1 }, { alphaC(acc, 120) });
+            d.filledCircle({ (x0 + x1) / 2, (y0 + y1) / 2 }, 1, { alphaC(acc, 200) });
+        };
+        edge(ccx, ccy, ax, ay);
+        edge(ccx, ccy, bx, by);
+        edge(bx, by, b2x, b2y);
+        auto node = [&](int x, int y, const char* name, Color c) {
+            d.filledCircle({ x, y }, s, { alphaC(c, 60) });
+            d.filledCircle({ x, y }, s - 4, { c });
+            text(d, name, x, y - 4, 8, Theme::bg, true, true);
+        };
+        node(ax, ay, "A", Theme::violet);
+        node(bx, by, "B1", Theme::amber);
+        node(b2x, b2y, "B2", Theme::red);
+        node(ccx, ccy, "C", Theme::cyan);
+    }
+
+    // The HIT card from the original Kick panel: min/max waveform over a time
+    // grid, the amp and pitch curves, DROP / DECAY markers. No heat map.
+    void drawKickHit(Draw& d, Track& tr, Box r)
+    {
+        auto& cap = tr.kickCap;
+        auto& eng = *tr.kick;
+        const float totalMs = kick_ui::Capture::N * kick_ui::Capture::MS_PER_BUCKET;
+        int anW = std::clamp(r.w / 5, 140, 320);
+        Box L { r.x + 16, r.y + 26, r.w - anW - 44, r.h - 44 };
+        Box A { r.x + r.w - anW - 14, r.y + 26, anW, r.h - 44 };
+        if (L.w < 60 || L.h < 60) return;
+
+        float waveH = std::max(40.0f, L.h * 0.46f);
+        Box S { L.x, L.y, L.w, (int)waveH };
+        Box G { L.x, S.y + S.h + 10, L.w, L.h - (int)waveH - 10 };
+        auto X = [&](float ms) { return L.x + (int)(L.w * ms / totalMs); };
+
+        // time grid
+        for (int ms = 100; ms < (int)totalMs; ms += 100) {
+            vline(d, X((float)ms), S.y, L.h, alphaC(Theme::text, 12));
+            char b[16];
+            snprintf(b, sizeof(b), "%d ms", ms);
+            text(d, b, X((float)ms) - 4, G.y + G.h + 4, 8, Theme::faint);
+        }
+
+        // waveform: min/max per half millisecond
+        float mid = S.y + S.h * 0.5f, amp = S.h * 0.48f;
+        hline(d, S.x, (int)mid, S.w, alphaC(Theme::text, 18));
+        int have = std::clamp((int)cap.count.load(), 0, (int)kick_ui::Capture::N);
+        if (have > 1) {
+            for (int i = 0; i < S.w; ++i) {
+                int a = (int)((long long)i * have / S.w);
+                int z = (int)((long long)(i + 1) * have / S.w);
+                if (z <= a) z = a + 1;
+                float lo = 0, hi = 0;
+                for (int k = a; k < z; ++k) { lo = std::min(lo, cap.lo[k]); hi = std::max(hi, cap.hi[k]); }
+                if (hi - lo < 0.004f) { hi += 0.002f; lo -= 0.002f; }
+                int y0 = (int)(mid - std::clamp(hi, -1.0f, 1.0f) * amp);
+                int y1 = (int)(mid - std::clamp(lo, -1.0f, 1.0f) * amp);
+                if (y0 == y1) y1 = y0 + 1;
+                d.line({ S.x + i, y0 }, { S.x + i, y1 }, { alphaC(Theme::amber, 210) });
+            }
+        } else {
+            hline(d, S.x, (int)mid, S.w, alphaC(Theme::amber, 140));
+        }
+
+        // amp shape over the waveform
+        {
+            int py = (int)mid;
+            for (int i = 0; i <= 200; ++i) {
+                float ms = totalMs * i / 200.0f;
+                int y = (int)(mid - eng.ampAt(ms) * amp);
+                int x = X(ms);
+                if (i) d.line({ X(totalMs * (i - 1) / 200.0f), py }, { x, y }, { alphaC(Theme::text, 45) });
+                py = y;
+            }
+        }
+
+        // log-frequency axis for the pitch curve
+        const float fLo = 20.0f, fHi = 16000.0f;
+        auto FY = [&](float hz) {
+            float n = std::log(std::max(hz, fLo) / fLo) / std::log(fHi / fLo);
+            return G.y + (int)(G.h * (1.0f - std::clamp(n, 0.0f, 1.0f)));
+        };
+        fill(d, G, alphaC(Theme::bg, 120));
+        for (float hz : { 100.0f, 1000.0f, 10000.0f }) {
+            hline(d, G.x, FY(hz), G.w, alphaC(Theme::text, 14));
+            text(d, hz >= 1000 ? (hz >= 10000 ? "10k" : "1k") : "100", G.x + G.w - 2, FY(hz) - 8, 8, Theme::faint);
+        }
+        {
+            float base = Kick32v5::ROOT_HZ * std::pow(2.0f, (cap.note - 60) / 12.0f);
+            float decay = eng.decayMsUi();
+            int py = 0;
+            for (int i = 0; i <= 240; ++i) {
+                float ms = totalMs * i / 240.0f;
+                if (ms > decay) break;
+                float hz = base * std::pow(2.0f, eng.pitchOctAt(ms));
+                int x = X(ms), y = FY(hz);
+                if (i) d.line({ X(totalMs * (i - 1) / 240.0f), py }, { x, y }, { alphaC(Theme::text, 170) });
+                py = y;
+            }
+        }
+
+        // DROP / DECAY markers
+        auto marker = [&](float ms, Color c, const char* name) {
+            if (ms > totalMs) return;
+            vdash(d, X(ms), S.y, S.h + G.h + 8, c);
+            text(d, name, X(ms) + 5, S.y + 4, 8, c, false, true);
+        };
+        marker(eng.dropMs(), alphaC(Theme::violet, 220), "DROP");
+        marker(eng.decayMsUi(), alphaC(Theme::amber, 200), "DECAY");
+
+        // header
+        text(d, "HIT", r.x + 16, r.y + 8, 12, Theme::text, false, true);
+        text(d, "out", r.x + 56, r.y + 10, 8, Theme::amber, false, true);
+        text(d, "amp", r.x + 86, r.y + 10, 8, Theme::muted, false, true);
+        text(d, "pitch", r.x + 120, r.y + 10, 8, Theme::text, false, true);
+        text(d, "spectrogram 20 Hz .. 16 kHz", r.x + 166, r.y + 10, 8, Theme::faint);
+        char buf[64];
+        float hz = Kick32v5::ROOT_HZ * std::pow(2.0f, (cap.note - 60) / 12.0f);
+        snprintf(buf, sizeof(buf), "note %d  /  %.1f Hz  /  600 ms", cap.note, hz);
+        textR(d, buf, r.x + r.w - 16, r.y + 10, 8, Theme::muted);
+
+        // live analyzer
+        fill(d, A, alphaC(Theme::bg, 150));
+        rstroke(d, A, 6, Theme::cardLine);
+        drawSpectrum(d, { A.x + 4, A.y + 4, A.w - 8, A.h - 8 }, tr, Theme::cyan);
+        text(d, "LIVE SPECTRUM", A.x + 6, A.y + 4, 8, Theme::faint);
+    }
+
+    void drawVisual(Draw& d)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        Box r = layout.visual;
+        if (tr.type == ENGINE_KICK) {
+            drawKickHit(d, tr, r);
+            return;
+        }
+
+        fill(d, r, Theme::panelBg);
+        rstroke(d, r, 10, Theme::cardLine);
+
+        char buf[96];
+        snprintf(buf, sizeof(buf), "%s  %s", engineName(tr.type), tr.mute ? "MUTED" : (transportPlaying.load() ? "PLAYING" : "STOPPED"));
+        text(d, buf, r.x + 12, r.y + 8, 8, Theme::muted, false, true);
+        snprintf(buf, sizeof(buf), "%d FPS  /  %.0f BPM", (int)std::lround(uiFps.load()), transportBpm.load());
+        textR(d, buf, r.x + r.w - 12, r.y + 8, 8, Theme::faint);
+
+        int top = r.y + 26;
+        int bottom = r.y + r.h - 10;
+        int specW = std::clamp(r.w / 4, 120, 300);
+        Box wave { r.x + 12, top, r.w - specW - 36, bottom - top };
+        Box spec { r.x + r.w - specW - 12, top, specW, bottom - top };
+
+        if (tr.type == ENGINE_ACID) {
+            drawTapeWave(d, tr, wave, Theme::amber);
+            drawRingWave(d, tr, { wave.x, wave.y + wave.h / 2, wave.w, wave.h / 2 }, Theme::green);
+            snprintf(buf, sizeof(buf), "OUTPUT 30 s  /  cutoff %.0f Hz", (double)tr.acidCap.liveCutoff);
+            text(d, buf, wave.x, bottom + 2, 8, Theme::faint);
+        } else {
+            Box algo { wave.x, wave.y, std::min(wave.w / 2, 280), wave.h - 14 };
+            drawFmAlgorithm(d, algo, Theme::violet);
+            drawRingWave(d, tr, { algo.x + algo.w + 10, wave.y, wave.w - algo.w - 10, wave.h - 14 }, Theme::pink);
+            text(d, "MONO FM OUTPUT", wave.x + 4, bottom + 2, 8, Theme::faint);
+        }
+
+        fill(d, spec, alphaC(Theme::bg, 140));
+        rstroke(d, spec, 6, Theme::cardLine);
+        drawSpectrum(d, { spec.x + 4, spec.y + 4, spec.w - 8, spec.h - 8 }, tr, Theme::cyan);
+        text(d, "LIVE SPECTRUM", spec.x + 6, spec.y + 4, 8, Theme::faint);
+    }
+
+    // ------------------------------------------------------------ sidebar
+    void sidebarLayout()
+    {
+        int x = layout.sidebar.x;
+        int w = layout.sidebar.w;
+        int H = layout.sidebar.h;
+        cpuRect = { x + 12, 36, w - 24, 152 };
+        masterRowRect = { x + 8, cpuRect.y + cpuRect.h + 12, w - 16, 46 };
+        masterVolRect = { masterRowRect.x + 40, masterRowRect.y + 8, masterRowRect.w - 90, 6 };
+        masterFxPillRect = { masterRowRect.x + masterRowRect.w - 46, masterRowRect.y + 5, 42, 16 };
+
+        int listTop = masterRowRect.y + masterRowRect.h + 4;
+        int listBottom = H - 96;
+        int rowH = std::max(42, (listBottom - listTop) / TRACK_COUNT);
+        rowH = std::min(rowH, 52);
+        for (int i = 0; i < TRACK_COUNT; ++i)
+            trackRowRect[i] = { x + 8, listTop + i * rowH, w - 16, rowH - 4 };
+
+        playBtnRect = { x + 12, H - 92, w - 24, 34 };
+        bpmMinusRect = { x + 12, H - 52, 30, 28 };
+        bpmBoxRect = { x + 46, H - 52, w - 92, 28 };
+        bpmPlusRect = { x + w - 42, H - 52, 30, 28 };
+    }
+
+    static Color loadCol(float lvl)
+    {
+        return lvl > 0.85f ? Theme::red : (lvl > 0.6f ? Theme::amber : Theme::cyan);
+    }
+
+    void drawSidebar(Draw& d)
+    {
+        sidebarLayout();
+        int x = layout.sidebar.x;
+        int w = layout.sidebar.w;
+        int H = layout.sidebar.h;
+        fill(d, layout.sidebar, Color { 14, 16, 21, 255 });
+        vline(d, w - 1, 0, H, Theme::cardLine);
+
+        text(d, "zic", x + 12, 10, 16, Theme::text, false, true);
+        text(d, "Studio", x + 40, 10, 16, Theme::cyan, false, true);
+
+        // ---- system / CPU card
+        bool cpuHot = cpuRect.contains(mousePos);
+        rfill(d, cpuRect, 6, Theme::card);
+        rstroke(d, cpuRect, 6, cpuHot ? Theme::cyan : Theme::cardLine);
+        int cx = cpuRect.x + 8, cy = cpuRect.y + 5;
+        text(d, "SYSTEM", cx, cy, 8, Theme::faint, false, true);
+        text(d, "PROC", cx, cy + 16, 8, Theme::muted, false, true);
+        char buf[64];
+        float proc = cpuUsage.load();
+        snprintf(buf, sizeof(buf), "%.0f%%", proc);
+        text(d, buf, cx + 38, cy + 10, 16, Theme::text, false, true);
+        snprintf(buf, sizeof(buf), "%.0f fps", uiFps.load());
+        textR(d, buf, cpuRect.x + cpuRect.w - 8, cy + 13, 8, Theme::muted);
+        Box pb { cx, cy + 32, cpuRect.w - 16, 7 };
+        fill(d, pb, Theme::cell);
+        float pl = std::clamp(proc / 100.0f, 0.0f, 1.0f);
+        fill(d, { pb.x, pb.y, (int)(pb.w * pl), pb.h }, loadCol(pl));
+        if (cpuHot) textR(d, "details", cpuRect.x + cpuRect.w - 8, cy + 24, 8, Theme::cyan);
+
+        // system average + process RSS
+        snprintf(buf, sizeof(buf), "SYS %.0f%%", sysCpuAvg);
+        text(d, buf, cx, cy + 44, 8, loadCol(std::clamp(sysCpuAvg / 100.0f, 0.0f, 1.0f)), false, true);
+        if (procRamMb >= 1024.0f) snprintf(buf, sizeof(buf), "RAM %.1f GB", procRamMb / 1024.0f);
+        else snprintf(buf, sizeof(buf), "RAM %.0f MB", procRamMb);
+        textR(d, buf, cpuRect.x + cpuRect.w - 8, cy + 44, 8, Theme::muted);
+
+        // per-core strip: up to 8 bars per row, with real spacing
+        int cores = (int)coreCpuPct.size();
+        if (cores <= 0) cores = 1;
+        snprintf(buf, sizeof(buf), "%d CORES", cores);
+        text(d, buf, cx, cy + 58, 8, Theme::faint);
+        int perRow = std::min(cores, 8);
+        int rows = (cores + perRow - 1) / perRow;
+        float gap = perRow <= 4 ? 10.0f : 6.0f;
+        float cellH = 7.0f;
+        float cellW = (cpuRect.w - 16 - gap * (perRow - 1)) / perRow;
+        int coreTop = cy + 72;
+        for (int i = 0; i < cores; ++i) {
+            int row = i / perRow, col = i % perRow;
+            Box b { cx + (int)(col * (cellW + gap)), coreTop + (int)(row * (cellH + gap)), (int)cellW, (int)cellH };
+            rfill(d, b, 3, Theme::cell);
+            float lvl = coreCpuPct.empty() ? 0.0f : std::clamp(coreCpuPct[i] / 100.0f, 0.0f, 1.0f);
+            if (lvl > 0.005f) rfill(d, { b.x, b.y, (int)(b.w * lvl), b.h }, 3, loadCol(lvl));
+        }
+        int coreBottom = coreTop + (int)(rows * (cellH + gap));
+        text(d, "click for thread details", cx, coreBottom + 1, 8, Theme::faint);
+        std::time_t tt = std::time(nullptr);
+        std::tm tmv {};
+        localtime_r(&tt, &tmv);
+        snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+        textR(d, buf, cpuRect.x + cpuRect.w - 8, coreBottom + 1, 8, Theme::faint);
+
+        // ---- master strip, styled like a track row
         {
             bool mv = masterView.load();
-            sf::FloatRect row { x + 8, y, w - 16, rowH - 4 };
-            masterViewBtnRect = row;
-            bool hot = row.contains(mouse);
-            rrect(t, row, 7.0f, mv ? sf::Color(30, 34, 44) : (hot ? sf::Color(24, 27, 34) : Theme::card), mv ? Theme::accent : Theme::cardLine);
-
-            // small mixer glyph instead of a track number, so the row matches
-            // the track strips without a second "MASTER" label colliding
+            bool hot = masterRowRect.contains(mousePos);
+            rfill(d, masterRowRect, 7, mv ? Color { 30, 34, 44, 255 } : (hot ? Color { 24, 27, 34, 255 } : Theme::card));
+            rstroke(d, masterRowRect, 7, mv ? Theme::cyan : Theme::cardLine);
+            // small mixer glyph instead of a track number
             for (int k = 0; k < 3; ++k) {
-                float lx = row.left + 18 + k * 5.0f;
-                rrect(t, { lx, row.top + 7, 1.5f, 13 }, 0.75f, alpha(Theme::accent, 170));
-                float ky = row.top + 9 + k * 3.0f;
-                rrect(t, { lx - 1.75f, ky, 5, 3 }, 1.5f, mv ? Theme::accent : Theme::muted);
+                int lx = masterRowRect.x + 16 + k * 6;
+                vline(d, lx, masterRowRect.y + 7, 13, alphaC(Theme::cyan, 170));
+                fill(d, { lx - 3, masterRowRect.y + 9 + k * 3, 7, 3 }, mv ? Theme::cyan : Theme::muted);
             }
-
-            // same volume bar as the track rows, scroll to change it
-            sf::FloatRect vr { row.left + 40, row.top + 8, row.width - 90, 6 };
-            masterVolRect = vr;
-            rrect(t, vr, 3.0f, Theme::cell);
-            float mvv = masterVolume.load();
-            rrect(t, { vr.left, vr.top, vr.width * mvv, vr.height }, 3.0f, Theme::accent);
-
-            char mb[32];
-            snprintf(mb, sizeof(mb), "MASTER BUS  %d%%", (int)std::round(mvv * 100));
-            label(t, mb, row.left + 18, row.top + 25, 9, Theme::muted, false, true, 0.8f);
-
-            // drill-in pill, mirrors the M/S pills on the track rows
-            sf::FloatRect fx { row.left + row.width - 46, row.top + 5, 42, 16 };
-            rrect(t, fx, 4.0f, mv ? Theme::accent : Theme::cell, Theme::cardLine);
-            label(t, "FX", fx.left + fx.width * 0.5f, fx.top + 3, 8, mv ? sf::Color(12, 14, 16) : Theme::muted, true, true, 0.8f);
-
-            // output meter hugging the row edge, like the track activity meters
-            // (drawn as a live overlay in drawLiveMeters)
-            if (!cachingChrome) {
-                float lvl = std::clamp(masterMeter.load(), 0.0f, 1.0f);
-                if (lvl > 0.02f)
-                    rrect(t, { row.left + row.width - 2, row.top + 4, 2, row.height - 8 }, 1.0f, Theme::accent);
-            }
+            fill(d, masterVolRect, Theme::cell);
+            fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::cyan);
+            snprintf(buf, sizeof(buf), "MASTER BUS  %d%%", (int)std::lround(masterVolume.load() * 100));
+            text(d, buf, masterRowRect.x + 40, masterRowRect.y + 24, 8, Theme::muted, false, true);
+            rfill(d, masterFxPillRect, 4, mv ? Theme::cyan : Theme::cell);
+            rstroke(d, masterFxPillRect, 4, Theme::cardLine);
+            text(d, "FX", masterFxPillRect.x + masterFxPillRect.w / 2, masterFxPillRect.y + 4, 8,
+                mv ? Theme::bg : Theme::muted, true, true);
         }
 
-        // track list, right under the master strip
-        y += rowH;
+        // ---- track list
         for (int i = 0; i < TRACK_COUNT; ++i) {
             Track& tr = *tracks[i];
-            bool sel = (selectedTrack.load() == i);
-            sf::FloatRect row { x + 8, y, w - 16, rowH - 4 };
-            trackRowRect[i] = row;
-            rrect(t, row, 7.0f, sel ? sf::Color(30, 34, 44) : Theme::card, sel ? tr.color : Theme::cardLine);
+            bool sel = selectedTrack.load() == i;
+            Box row = trackRowRect[i];
+            rfill(d, row, 7, sel ? Color { 30, 34, 44, 255 } : Theme::card);
+            rstroke(d, row, 7, sel ? tr.color : Theme::cardLine);
 
-            rrect(t, { row.left + 7, row.top + 9, 6, 6 }, 3.0f, tr.color);
-            char nb[8];
-            snprintf(nb, sizeof(nb), "%02d", i + 1);
-            label(t, nb, row.left + 18, row.top + 6, 11, sel ? tr.color : Theme::text, false, true, 0.4f);
+            fill(d, { row.x + 7, row.y + 9, 6, 6 }, tr.color);
+            snprintf(buf, sizeof(buf), "%02d", i + 1);
+            text(d, buf, row.x + 18, row.y + 6, 8, sel ? tr.color : Theme::text, false, true);
 
-            // engine name + cog on the second line
-            label(t, engineName(tr.type), row.left + 18, row.top + 25, 9, Theme::muted, false, true, 0.8f);
-            sf::FloatRect cg { row.left + 68, row.top + 24, 14, 14 };
-            trackCogRect[i] = cg;
-            bool chot = cg.contains(mouse);
-            rrect(t, cg, 4.0f, chot ? sf::Color(48, 52, 64) : Theme::cell, Theme::cardLine);
-            drawCog(t, cg.left + 7, cg.top + 7, 4.0f, Theme::muted);
-
-            // volume slider (top line, M/S to its right)
-            sf::FloatRect vr { row.left + 40, row.top + 8, row.width - 90, 6 };
+            Box vr { row.x + 40, row.y + 8, row.w - 90, 6 };
             trackVolRect[i] = vr;
-            rrect(t, vr, 3.0f, Theme::cell);
-            rrect(t, { vr.left, vr.top, vr.width * tr.volume, vr.height }, 3.0f, sel ? tr.color : Theme::accent);
+            fill(d, vr, Theme::cell);
+            fill(d, { vr.x, vr.y, (int)(vr.w * tr.volume), vr.h }, sel ? tr.color : Theme::cyan);
 
-            // mute / solo
-            sf::FloatRect mr { row.left + row.width - 44, row.top + 5, 18, 16 };
-            sf::FloatRect sr { row.left + row.width - 22, row.top + 5, 18, 16 };
+            Box mr { row.x + row.w - 44, row.y + 5, 18, 15 };
+            Box sr { row.x + row.w - 22, row.y + 5, 18, 15 };
             trackMuteRect[i] = mr;
             trackSoloRect[i] = sr;
-            rrect(t, mr, 4.0f, tr.mute ? sf::Color(230, 70, 80) : Theme::cell, Theme::cardLine);
-            rrect(t, sr, 4.0f, tr.solo ? sf::Color(255, 200, 60) : Theme::cell, Theme::cardLine);
-            label(t, "M", mr.left + 6, mr.top + 2, 8, tr.mute ? sf::Color(12, 14, 16) : Theme::muted, true);
-            label(t, "S", sr.left + 6, sr.top + 2, 8, tr.solo ? sf::Color(12, 14, 16) : Theme::muted, true);
+            rfill(d, mr, 4, tr.mute ? Theme::red : Theme::cell);
+            rfill(d, sr, 4, tr.solo ? Theme::amber : Theme::cell);
+            text(d, "M", mr.x + 9, mr.y + 4, 8, tr.mute ? Theme::bg : Theme::muted, true, true);
+            text(d, "S", sr.x + 9, sr.y + 4, 8, tr.solo ? Theme::bg : Theme::muted, true, true);
 
-            // activity meter hugging the row edge (live overlay in drawLiveMeters)
-            if (!cachingChrome) {
-                float lvl = std::clamp(tr.meter.load(), 0.0f, 1.0f);
-                if (!tr.mute && lvl > 0.02f)
-                    rrect(t, { row.left + row.width - 2, row.top + 4, 2, row.height - 8 }, 1.0f, sel ? tr.color : Theme::accent);
-            }
-            y += rowH;
+            text(d, engineName(tr.type), row.x + 18, row.y + 24, 8, Theme::muted, false, true);
+            Box cg { row.x + 68, row.y + 22, 14, 14 };
+            trackCogRect[i] = cg;
+            bool chot = cg.contains(mousePos);
+            rfill(d, cg, 4, chot ? Color { 48, 52, 64, 255 } : Theme::cell);
+            if (icoCog) icoCog({ cg.x + 1, cg.y + 1 }, { 12, 12 }, Theme::muted);
+            else rstroke(d, cg, 4, Theme::muted);
         }
 
-        // engine cog menu (drawn above everything else in the sidebar)
-        if (engineMenuTrack >= 0 && engineMenuTrack < TRACK_COUNT) {
-            sf::FloatRect cg = trackCogRect[engineMenuTrack];
-            sf::FloatRect menu { x + 8, cg.top + cg.height + 2, w - 16, ENGINE_COUNT * 26.0f + 4 };
-            if (menu.top + menu.height > H) menu.top = cg.top - menu.height - 2;
-            rrect(t, menu, 7.0f, Theme::card, Theme::cardLine);
-            for (int i = 0; i < ENGINE_COUNT; ++i) {
-                sf::FloatRect ir { menu.left + 2, menu.top + 2 + i * 26.0f, menu.width - 4, 26 };
-                engineDropItemRect[i] = ir;
-                bool hot = ir.contains(mouse);
-                bool cur = tracks[engineMenuTrack]->type == i;
-                rrect(t, ir, 5.0f, cur ? tracks[engineMenuTrack]->color : (hot ? sf::Color(38, 42, 52) : Theme::card), Theme::cardLine);
-                label(t, engineName(i), ir.left + 8, ir.top + 7, 9, cur ? sf::Color(12, 12, 14) : Theme::text, false, true, 0.6f);
-            }
-        }
-
-        // ---- sticky bottom: master FX, master volume, transport
-        float bottom = H - 10.0f;
-
-        // transport: play + tempo
-        playBtnRect = { x + 12, bottom - 92, w - 24, 34 };
+        // ---- transport
         bool playing = transportPlaying.load();
-        rrect(t, playBtnRect, 9.0f, playing ? sf::Color(70, 210, 130) : Theme::card, playing ? sf::Color(70, 210, 130) : Theme::cardLine);
+        rfill(d, playBtnRect, 9, playing ? Theme::green : Theme::card);
+        rstroke(d, playBtnRect, 9, playing ? Theme::green : Theme::cardLine);
+        int licx = playBtnRect.x + 14;
         if (playing) {
-            sf::RectangleShape stop({ 12, 12 });
-            stop.setPosition(playBtnRect.left + (playBtnRect.width - 12) * 0.5f, playBtnRect.top + 11);
-            stop.setFillColor(sf::Color(12, 14, 16));
-            t.draw(stop);
+            if (icoStop) icoStop({ licx, playBtnRect.y + 10 }, { 14, 14 }, Theme::bg);
+            else fill(d, { licx, playBtnRect.y + 11, 12, 12 }, Theme::bg);
         } else {
-            float cx = playBtnRect.left + playBtnRect.width * 0.5f;
-            sf::ConvexShape pl(3);
-            pl.setPoint(0, { cx - 6, playBtnRect.top + 9 });
-            pl.setPoint(1, { cx + 8, playBtnRect.top + 17 });
-            pl.setPoint(2, { cx - 6, playBtnRect.top + 25 });
-            pl.setFillColor(Theme::text);
-            t.draw(pl);
+            if (icoPlay) icoPlay({ licx, playBtnRect.y + 10 }, { 14, 14 }, Theme::text);
         }
-        label(t, playing ? "STOP" : "PLAY", playBtnRect.left + 12, playBtnRect.top + 10, 10, playing ? sf::Color(12, 14, 16) : Theme::text, false, true, 1.0f);
+        text(d, playing ? "STOP" : "PLAY", playBtnRect.x + 32, playBtnRect.y + 10, 12,
+            playing ? Theme::bg : Theme::text, false, true);
 
-        bpmMinusRect = { x + 12, bottom - 52, 30, 28 };
-        bpmBoxRect = { x + 46, bottom - 52, w - 92, 28 };
-        bpmPlusRect = { x + w - 42, bottom - 52, 30, 28 };
-        rrect(t, bpmMinusRect, 7.0f, Theme::card, Theme::cardLine);
-        rrect(t, bpmBoxRect, 7.0f, Theme::card, Theme::cardLine);
-        rrect(t, bpmPlusRect, 7.0f, Theme::card, Theme::cardLine);
-        label(t, "-", bpmMinusRect.left + 12, bpmMinusRect.top + 6, 16, Theme::muted, true);
-        label(t, "+", bpmPlusRect.left + 12, bpmPlusRect.top + 6, 16, Theme::muted, true);
-        char buf[32];
+        rfill(d, bpmMinusRect, 7, Theme::card);
+        rfill(d, bpmBoxRect, 7, Theme::card);
+        rfill(d, bpmPlusRect, 7, Theme::card);
+        text(d, "-", bpmMinusRect.x + 15, bpmMinusRect.y + 6, 16, Theme::muted, true, true);
+        text(d, "+", bpmPlusRect.x + 15, bpmPlusRect.y + 6, 16, Theme::muted, true, true);
         snprintf(buf, sizeof(buf), "%.0f", transportBpm.load());
-        label(t, buf, bpmBoxRect.left + bpmBoxRect.width * 0.5f, bpmBoxRect.top + 4, 15, Theme::text, true, true, 0.5f);
-        label(t, "BPM", bpmBoxRect.left + bpmBoxRect.width * 0.5f, bpmBoxRect.top + 20, 7, Theme::muted, true, false, 1.4f);
-
-        // master volume and FX live in the master strip / master view
+        text(d, buf, bpmBoxRect.x + bpmBoxRect.w / 2, bpmBoxRect.y + 3, 12, Theme::text, true, true);
+        text(d, "BPM", bpmBoxRect.x + bpmBoxRect.w / 2, bpmBoxRect.y + 17, 8, Theme::muted, true);
     }
 
-    // small gear glyph drawn with primitives (no font dependency)
-    static void drawCog(sf::RenderTarget& t, float cx, float cy, float r, sf::Color c)
+    void drawSidebarOverlay(Draw& d)
     {
-        for (int i = 0; i < 8; ++i) {
-            float a = i * 0.785398f;
-            sf::RectangleShape tooth({ 2.0f, 3.0f });
-            tooth.setOrigin(1.0f, 1.5f);
-            tooth.setPosition(cx + std::cos(a) * (r + 1.2f), cy + std::sin(a) * (r + 1.2f));
-            tooth.setRotation(a * 180.0f / 3.14159265f + 90.0f);
-            tooth.setFillColor(c);
-            t.draw(tooth);
+        int sel = selectedTrack.load();
+        for (int i = 0; i < TRACK_COUNT; ++i) {
+            Track& tr = *tracks[i];
+            Box r = trackRowRect[i];
+            int h = r.h - 8;
+            if (h <= 0) continue;
+            fill(d, { r.x + r.w - 2, r.y + 4, 2, h }, Theme::cell);
+            float m = std::clamp(tr.meter.load(), 0.0f, 1.0f);
+            if (tr.mute || m <= 0.02f) continue;
+            int lvl = std::clamp((int)(h * m), 1, h);
+            fill(d, { r.x + r.w - 2, r.y + 4 + h - lvl, 2, lvl }, sel == i ? tr.color : Theme::cyan);
         }
-        sf::CircleShape ring(r);
-        ring.setOrigin(r, r);
-        ring.setPosition(cx, cy);
-        ring.setFillColor(sf::Color::Transparent);
-        ring.setOutlineThickness(1.6f);
-        ring.setOutlineColor(c);
-        t.draw(ring);
-        sf::CircleShape hole(r * 0.35f);
-        hole.setOrigin(r * 0.35f, r * 0.35f);
-        hole.setPosition(cx, cy);
-        hole.setFillColor(c);
-        t.draw(hole);
+        Box r = masterRowRect;
+        int h = r.h - 8;
+        if (h > 0) {
+            fill(d, { r.x + r.w - 2, r.y + 4, 2, h }, Theme::cell);
+            float ml = std::clamp(masterMeter.load(), 0.0f, 1.0f);
+            if (ml > 0.02f) {
+                int lvl = std::clamp((int)(h * ml), 1, h);
+                fill(d, { r.x + r.w - 2, r.y + 4 + h - lvl, 2, lvl }, Theme::cyan);
+            }
+        }
     }
 
-    sf::FloatRect splitterRect()
+    // ------------------------------------------------------------ engine menu
+    void drawEngineMenu(Draw& d)
     {
-        if (layout.seqRight)
-            return { layout.seq.left - 4, 0, 8, layout.H };
-        return { layout.sidebar.width, layout.seq.top - 4, layout.W - layout.sidebar.width, 8 };
+        if (engineMenuTrack < 0) return;
+        Box cog = trackCogRect[engineMenuTrack];
+        int w = 148, h = 10 + ENGINE_COUNT * 26;
+        int x = std::min(cog.x, layout.sidebar.x + layout.sidebar.w - w - 8);
+        int y = std::min(cog.y + cog.h + 2, layout.sidebar.h - h - 8);
+        engineMenuRect = { x, y, w, h };
+        rfill(d, engineMenuRect, 8, Color { 22, 25, 33, 255 });
+        rstroke(d, engineMenuRect, 8, Theme::cyan);
+        for (int i = 0; i < ENGINE_COUNT; ++i) {
+            Box o { x + 5, y + 5 + i * 26, w - 10, 24 };
+            engineMenuOpt[i] = o;
+            bool hot = o.contains(mousePos);
+            bool cur = tracks[engineMenuTrack]->type == i;
+            rfill(d, o, 5, hot ? Color { 38, 43, 56, 255 } : Theme::card);
+            d.filledCircle({ o.x + 12, o.y + 12 }, 4, { i == 0 ? Theme::amber : (i == 1 ? Theme::cyan : Theme::violet) });
+            text(d, engineName(i), o.x + 22, o.y + 7, 8, cur ? Theme::text : Theme::muted, false, true);
+            if (cur) textR(d, "ACTIVE", o.x + o.w - 8, o.y + 7, 8, Theme::cyan);
+        }
     }
 
-    void drawSplitter(sf::RenderTarget& t, sf::Vector2f mouse)
+    // ------------------------------------------------------------ cards input
+    void cardsPressed(Point p, sf::Mouse::Button button, bool shift)
     {
-        sf::FloatRect r = splitterRect();
-        bool hot = r.contains(mouse) || dragSplit;
-        rrect(t, r, 0.0f, hot ? sf::Color(56, 60, 74) : sf::Color(22, 25, 32));
-        if (layout.seqRight) {
-            for (int i = 0; i < 3; ++i)
-                rrect(t, { r.left + 2.5f, layout.H * 0.5f - 18 + i * 14.0f, 3, 8 }, 1.5f, Theme::muted);
+        int pot = knobAt(p);
+        if (pot < 0) return;
+        Track& tr = *tracks[selectedTrack.load()];
+        if (button == sf::Mouse::Right) {
+            resetPanelPot(tr, pot);
+            panelDirty = true;
+            return;
+        }
+        dragKind = DragKnob;
+        dragPot = pot;
+        dragStartY = (float)p.y;
+        dragStartNorm = potNorm(tr, pot);
+        (void)shift;
+    }
+
+    void cardsWheel(Point p, float dir, bool shift)
+    {
+        int pot = knobAt(p);
+        if (pot < 0) return;
+        Track& tr = *tracks[selectedTrack.load()];
+        float n = std::clamp(potNorm(tr, pot) + dir * (shift ? 0.10f : 0.03f), 0.0f, 1.0f);
+        setPanelNorm(tr, pot, n);
+        panelDirty = true;
+    }
+
+    // ------------------------------------------------------------ sequencer
+    void seqComputeGeometry()
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        Box s = layout.seq;
+        seqGridRect = { s.x + 12, s.y + 62, s.w - 24, s.h - 70 };
+        if (tr.type == ENGINE_KICK) {
+            seqGridRectDraw = seqGridRect;
+            seqRows = 4;
+            seqCellW = seqGridRect.w / 16.0f;
+            seqCellH = seqGridRect.h / 4.0f;
+            seqScrollRect = { 0, 0, 0, 0 };
         } else {
-            for (int i = 0; i < 3; ++i)
-                rrect(t, { layout.W * 0.5f - 18 + i * 14.0f, r.top + 2.5f, 8, 3 }, 1.5f, Theme::muted);
+            int keyW = 34, scrollW = 8;
+            seqGridRectDraw = { seqGridRect.x + keyW, seqGridRect.y,
+                seqGridRect.w - keyW - scrollW - 4, seqGridRect.h };
+            seqScrollRect = { seqGridRect.x + seqGridRect.w - scrollW, seqGridRect.y, scrollW, seqGridRect.h };
+            seqRows = 25;
+            seqCellW = seqGridRectDraw.w / 16.0f;
+            seqCellH = seqGridRectDraw.h / 25.0f;
         }
+    }
+
+    void seqToolbar()
+    {
+        Box s = layout.seq;
+        int top = s.y + 8;
+        seqBtn16 = { s.x + 236, top, 30, 18 };
+        seqBtn32 = { s.x + 270, top, 30, 18 };
+        seqClear = { s.x + s.w - 62, top, 50, 18 };
+        seqTrPlus = { seqClear.x - 12 - 20, top, 20, 18 };
+        seqTrBox = { seqTrPlus.x - 4 - 46, top, 46, 18 };
+        seqTrMinus = { seqTrBox.x - 4 - 20, top, 20, 18 };
+        int stripW = (s.w - 24 - 4 * 6) / 5;
+        int sx = s.x + 12;
+        for (int i = 0; i < 5; ++i) { stripRect[i] = { sx, s.y + 31, stripW, 18 }; sx += stripW + 6; }
+    }
+
+    void drawSeq(Draw& d)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        Box s = layout.seq;
+        fill(d, s, Color { 14, 16, 21, 255 });
+        hline(d, s.x, s.y, s.w, Theme::cardLine);
+        seqToolbar();
+        seqComputeGeometry();
+
+        if (icoNote) icoNote({ s.x + 12, s.y + 4 }, { 12, 12 }, Theme::muted);
+        text(d, "SEQUENCER", s.x + 28, s.y + 7, 8, Theme::text, false, true);
+        char info[96];
+        int plen = (tr.type == ENGINE_KICK) ? Sequencer::STEPS
+                  : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
+        snprintf(info, sizeof(info), "%s  -  %d steps  -  1/16", engineName(tr.type), plen);
+        text(d, info, s.x + 104, s.y + 9, 8, Theme::muted);
+
+        auto tab = [&](Box b, const char* txt, bool active) {
+            bool hot = b.contains(mousePos);
+            rfill(d, b, 6, active ? Theme::neon : (hot ? Color { 40, 43, 54, 255 } : Theme::card));
+            rstroke(d, b, 6, Theme::cardLine);
+            text(d, txt, b.x + b.w / 2, b.y + 4, 8, active ? Theme::bg : Theme::muted, true, true);
+        };
+        if (tr.type != ENGINE_KICK) {
+            int page = seqState[tr.index].page;
+            tab(seqBtn16, "16", page == 0);
+            tab(seqBtn32, "32", page == 1);
+        }
+        rfill(d, seqClear, 6, Theme::card);
+        rstroke(d, seqClear, 6, Theme::cardLine);
+        if (icoTrash) icoTrash({ seqClear.x + 3, seqClear.y + 3 }, { 10, 10 }, Theme::muted);
+        text(d, "CLEAR", seqClear.x + 15, seqClear.y + 5, 8, Theme::text, false, true);
+        auto sym = [&](Box b, const char* txt) {
+            bool hot = b.contains(mousePos);
+            rfill(d, b, 6, hot ? Color { 37, 41, 51, 255 } : Theme::cell);
+            rstroke(d, b, 6, Theme::cardLine);
+            text(d, txt, b.x + b.w / 2, b.y + 3, 12, Theme::text, true, true);
+        };
+        sym(seqTrMinus, "-");
+        sym(seqTrPlus, "+");
+        rfill(d, seqTrBox, 6, Theme::cell);
+        rstroke(d, seqTrBox, 6, Theme::cardLine);
+        int trn = seqTranspose(tr);
+        snprintf(info, sizeof(info), "TR %+d", trn);
+        text(d, info, seqTrBox.x + seqTrBox.w / 2, seqTrBox.y + 4, 8, Theme::text, true);
+
+        // selected-step edit strip
+        static const char* stripNames[5] = { "NOTE", "LEN", "VEL", "SLIDE", "ACC" };
+        int edit = seqState[tr.index].edit;
+        bool editOk = edit >= 0 && (tr.type == ENGINE_KICK ? edit < Sequencer::STEPS : edit < plen);
+        for (int i = 0; i < 5; ++i) {
+            Box b = stripRect[i];
+            bool hot = b.contains(mousePos);
+            rfill(d, b, 6, hot ? Color { 40, 43, 54, 255 } : Theme::cell);
+            rstroke(d, b, 6, Theme::cardLine);
+            char v[32];
+            bool active = false;
+            Color ac = Theme::neon;
+            if (!editOk) {
+                snprintf(v, sizeof(v), "%s", stripNames[i]);
+            } else if (tr.type == ENGINE_KICK) {
+                auto& st = tr.kickSeq->steps[edit];
+                if (i == 0) { snprintf(v, sizeof(v), "%+d st", st.note); active = st.on; ac = tr.color; }
+                else if (i == 1) snprintf(v, sizeof(v), "1 step");
+                else if (i == 2) { snprintf(v, sizeof(v), st.on ? "ON" : "OFF"); active = st.on; ac = tr.color; }
+                else snprintf(v, sizeof(v), "-");
+            } else {
+                auto get = [&](auto& s) {
+                    if (i == 0) { char nn[8]; noteName(s.note, nn, sizeof(nn)); snprintf(v, sizeof(v), "%s", nn); active = s.on; ac = tr.color; }
+                    else if (i == 1) { snprintf(v, sizeof(v), "L %.2f", s.length); }
+                    else if (i == 2) { snprintf(v, sizeof(v), "V %d", (int)std::lround(s.velocity * 100)); }
+                    else if (i == 3) { snprintf(v, sizeof(v), "SLIDE"); active = s.slide; ac = Theme::cyan; }
+                    else { snprintf(v, sizeof(v), "ACC"); active = s.accent; ac = Theme::amber; }
+                };
+                if (tr.type == ENGINE_ACID) get(tr.acidSeq->steps[edit]);
+                else get(tr.fm4Seq->steps[edit]);
+            }
+            text(d, v, b.x + b.w / 2, b.y + 5, 8, active ? Theme::bg : Theme::text, true, true);
+            if (active) { fill(d, { b.x + 2, b.y + b.h - 2, b.w - 4, 2 }, ac); }
+        }
+
+        if (tr.type == ENGINE_KICK) drawKickGrid(d, tr);
+        else drawSynthGrid(d, tr);
+    }
+
+    void drawKickGrid(Draw& d, Track& tr)
+    {
+        int cw = (int)seqCellW;
+        int rh = (int)seqCellH;
+        int edit = seqState[tr.index].edit;
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 16; ++col) {
+                int i = row * 16 + col;
+                Box r { seqGridRectDraw.x + col * cw + 3, seqGridRectDraw.y + row * rh + 3, cw - 6, rh - 6 };
+                bool on = tr.kickSeq->steps[i].on;
+                rfill(d, r, 4, on ? tr.color : Theme::cell);
+                rstroke(d, r, 4, on ? tr.color : Theme::cardLine);
+                if (on) {
+                    int mx = r.x + r.w / 2, my = r.y + r.h / 2;
+                    fill(d, { mx - 7, my - 5, 3, 10 }, Theme::bg);
+                    fill(d, { mx - 1, my - 7, 3, 14 }, Theme::bg);
+                    fill(d, { mx + 5, my - 5, 3, 10 }, Theme::bg);
+                    int n = tr.kickSeq->steps[i].note;
+                    if (n != 0) {
+                        char nb[8];
+                        snprintf(nb, sizeof(nb), "%+d", n);
+                        text(d, nb, mx, my + 8, 8, Theme::bg, true);
+                    }
+                }
+                if (edit == i) rstroke(d, r, 4, Theme::text, 2);
+                if (row == 0 && col % 4 == 0) {
+                    char nb[8];
+                    snprintf(nb, sizeof(nb), "%d", col + 1);
+                    text(d, nb, r.x + 3, r.y + 2, 8, Theme::faint);
+                }
+            }
+        }
+    }
+
+    void drawSynthGrid(Draw& d, Track& tr)
+    {
+        Box g = seqGridRect;
+        fill(d, g, Color { 14, 16, 21, 255 });
+        Box grid = seqGridRectDraw;
+        Box scroll = seqScrollRect;
+        int base = seqState[tr.index].base;
+        int page = seqState[tr.index].page;
+        int rows = seqRows;
+        float cellH = seqCellH;
+        float cellW = seqCellW;
+
+        rfill(d, grid, 8, Color { 13, 14, 18, 255 });
+        rstroke(d, grid, 8, Theme::cardLine);
+        for (int row = 0; row < rows; ++row) {
+            int midi = base + (rows - 1 - row);
+            int k = ((midi % 12) + 12) % 12;
+            bool black = (k == 1 || k == 3 || k == 6 || k == 8 || k == 10);
+            int y = grid.y + (int)(row * cellH);
+            if (black) fill(d, { grid.x, y, grid.w, (int)std::ceil(cellH) }, Color { 15, 16, 22, 255 });
+            bool isC = k == 0;
+            hline(d, grid.x, y, grid.w, alphaC(Theme::text, isC ? 26 : 9));
+            if (isC || cellH >= 12) {
+                char nb[8];
+                noteName(midi, nb, sizeof(nb));
+                text(d, nb, grid.x - 6, y + (int)(cellH * 0.5f) - 4, 8,
+                    isC ? Theme::neon : (black ? Theme::faint : Theme::muted), true, isC);
+            }
+        }
+        for (int c = 0; c <= 16; ++c) {
+            int x = grid.x + (int)(c * cellW);
+            vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 4 == 0) ? 26 : 10));
+        }
+
+        int plen = (tr.type == ENGINE_ACID) ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength;
+        int startStep = page * 16;
+        int edit = seqState[tr.index].edit;
+        auto drawSteps = [&](auto& steps, int count) {
+            for (int i = 0; i < count; ++i) {
+                const auto& s = steps[i];
+                if (!s.on) continue;
+                float col = (float)(i - startStep);
+                if (col + s.length <= 0.0f || col >= 16.0f) continue;
+                int off = (int)s.note - base;
+                if (off < 0 || off >= rows) continue;
+                int ny = grid.y + (int)((rows - 1 - off) * cellH) + 1;
+                int nx = grid.x + (int)(col * cellW) + 1;
+                int nw = std::max(6, (int)(s.length * cellW) - 2);
+                int nh = std::max(4, (int)cellH - 2);
+                if (nx < grid.x) { nw -= grid.x - nx; nx = grid.x; }
+                if (nx + nw > grid.x + grid.w) nw = grid.x + grid.w - nx;
+                Color c = s.accent ? Theme::amber : (s.slide ? Theme::cyan : tr.color);
+                rfill(d, { nx, ny, nw, nh }, 2, alphaC(c, 80));
+                int vh = std::clamp((int)(nh * s.velocity), 2, nh);
+                fill(d, { nx, ny + nh - vh, nw, vh }, c);
+                rstroke(d, { nx, ny, nw, nh }, 2, (edit == i) ? Theme::text : alphaC(c, 180));
+                if (s.slide && nw > 16) text(d, ">", nx + nw - 8, ny + nh / 2 - 4, 8, Theme::bg, true, true);
+                if (s.accent) fill(d, { nx + nw - 5, ny + 2, 3, 3 }, Color { 90, 40, 10, 255 });
+            }
+        };
+        if (tr.type == ENGINE_ACID) drawSteps(tr.acidSeq->steps, plen);
+        else drawSteps(tr.fm4Seq->steps, plen);
+
+        // scrollbar
+        rfill(d, scroll, 4, Color { 20, 22, 28, 255 });
+        rstroke(d, scroll, 4, Theme::cardLine);
+        int total = 128, view = rows;
+        int scrollable = std::max(1, total - view);
+        float th = std::max(18.0f, scroll.h * view / (float)total);
+        float tp = std::clamp((127 - view - base) / (float)scrollable, 0.0f, 1.0f);
+        rfill(d, { scroll.x, scroll.y + (int)(tp * (scroll.h - th)), scroll.w, (int)th }, 4, Theme::neon);
+    }
+
+    void drawSeqOverlay(Draw& d)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        if (tr.type == ENGINE_KICK) {
+            int cur = tr.kickSeq->current.load();
+            if (cur < 0) return;
+            int row = cur / 16, col = cur % 16;
+            if (row < 0 || row > 3) return;
+            int cw = (int)seqCellW, rh = (int)seqCellH;
+            Box r { seqGridRectDraw.x + col * cw + 3, seqGridRectDraw.y + row * rh + 3, cw - 6, rh - 6 };
+            rstroke(d, r, 4, Theme::neon, 2);
+        } else {
+            int cur = (tr.type == ENGINE_ACID) ? tr.acidSeq->currentStep.load() : tr.fm4Seq->currentStep.load();
+            int col = cur - seqState[tr.index].page * 16;
+            if (col < 0 || col >= 16) return;
+            int x = seqGridRectDraw.x + (int)(col * seqCellW);
+            int cw = (int)seqCellW;
+            fill(d, { x, seqGridRectDraw.y, cw, seqGridRectDraw.h }, alphaC(Theme::neon, 22));
+            vline(d, x, seqGridRectDraw.y, seqGridRectDraw.h, alphaC(Theme::neon, 170));
+        }
+    }
+
+    // ------------------------------------------------------------ master view
+    void drawMaster(Draw& d)
+    {
+        Box a = layout.content;
+        fill(d, a, Color { 12, 14, 18, 255 });
+        masterAnim += 0.02f;
+
+        if (icoAudio) icoAudio({ a.x + 36, a.y + 18 }, { 24, 24 }, Theme::cyan);
+        text(d, "MASTER", a.x + 68, a.y + 20, 24, Theme::text, false, true);
+        text(d, "master bus  -  volume, delay, reverb", a.x + 70, a.y + 52, 8, Theme::muted);
+        hline(d, a.x + 68, a.y + 72, 44, Theme::cyan);
+
+        int gap = 20, margin = 36;
+        int cardW = std::clamp((a.w - 2 * margin - 2 * gap) / 3, 220, 400);
+        int totalW = cardW * 3 + gap * 2;
+        int left = a.x + (a.w - totalW) / 2;
+        int contentTop = a.y + 96;
+        int contentBottom = a.y + a.h - 40;
+        int cardH = std::min(std::clamp((int)(a.h * 0.40f), 320, 400), contentBottom - contentTop);
+        int top = contentTop + std::max(0, (contentBottom - contentTop - cardH) / 2);
+        Box cards[3];
+        for (int i = 0; i < 3; ++i) cards[i] = { left + i * (cardW + gap), top, cardW, cardH };
+
+        auto card = [&](int i, const char* title, const char* sub, Color c) {
+            Box& r = cards[i];
+            rfill(d, r, 12, Theme::card);
+            rstroke(d, r, 12, Theme::cardLine);
+            rfill(d, { r.x + 16, r.y, r.w - 32, 3 }, 2, alphaC(c, 150));
+            text(d, title, r.x + 20, r.y + 14, 12, c, false, true);
+            text(d, sub, r.x + 20, r.y + 32, 8, Theme::muted);
+            hline(d, r.x + 20, r.y + 54, r.w - 40, Theme::cardLine);
+        };
+
+        // ---- output
+        card(0, "OUTPUT", "master level", Theme::cyan);
+        {
+            Box& c = cards[0];
+            char pct[16];
+            snprintf(pct, sizeof(pct), "%d%%", (int)std::lround(masterVolume.load() * 100));
+            text(d, pct, c.x + 20, c.y + 66, 24, Theme::text, false, true);
+            text(d, "MASTER VOLUME", c.x + 20, c.y + 102, 8, Theme::muted, false, true);
+            masterPanelVolRect = { c.x + 20, c.y + 122, c.w - 40, 10 };
+            fill(d, masterPanelVolRect, Theme::cell);
+            fill(d, { masterPanelVolRect.x, masterPanelVolRect.y,
+                        (int)(masterPanelVolRect.w * masterVolume.load()), masterPanelVolRect.h }, Theme::cyan);
+            text(d, "OUTPUT", c.x + 20, c.y + 156, 8, Theme::muted, false, true);
+            masterPanelMeterRect = { c.x + 20, c.y + 176, c.w - 40, 12 };
+            fill(d, masterPanelMeterRect, Theme::cell);
+        }
+
+        // ---- delay: an echo train (spacing = TIME, tail = FDBK, height = LEVEL)
+        card(1, "DELAY", "master send effect", Theme::amber);
+        {
+            Box& c = cards[1];
+            Box v { c.x + 20, c.y + 64, c.w - 40, 86 };
+            float baseY = v.y + v.h * 0.82f;
+            float time = fxDelayTime.load(), fb = fxDelayFeedback.load(), level = fxDelayLevel.load();
+            int taps = 4 + (int)std::lround(time * 6.0f);
+            float step = v.w / (taps + 1.0f);
+            float maxH = v.h * 0.82f * (0.35f + 0.65f * level);
+            int phase = taps > 0 ? (int)(masterAnim * (2.0f + 6.0f * time)) % taps : 0;
+            text(d, "ECHO TAPS", v.x, c.y + 58, 8, Theme::faint, false, true);
+            hline(d, v.x, (int)baseY, v.w, alphaC(Theme::text, 14));
+            for (int i = 0; i < taps; ++i) {
+                float decay = std::pow(std::max(0.05f, fb), i * 0.85f);
+                float h = maxH * decay;
+                int x = v.x + (int)(step * (i + 0.7f));
+                bool hi = i == phase;
+                Color col = hi ? Color { 255, 220, 150, 255 } : Theme::amber;
+                if (hi) rfill(d, { x - 8, (int)(baseY - h - 3), 16, (int)(h + 6) }, 7, alphaC(Theme::amber, 26));
+                rfill(d, { x - 2, (int)(baseY - h), 5, (int)h }, 2, alphaC(col, (int)(60 + 175 * decay)));
+                d.filledCircle({ x, (int)(baseY - h) }, hi ? 4 : 2, { alphaC(col, (int)(90 + 160 * decay)) });
+            }
+        }
+
+        // ---- reverb: a diffuse decaying cloud
+        card(2, "REVERB", "master send effect", Theme::violet);
+        {
+            Box& c = cards[2];
+            Box v { c.x + 20, c.y + 64, c.w - 40, 86 };
+            float baseY = v.y + v.h * 0.82f;
+            float size = fxReverbSize.load(), level = fxReverbLevel.load();
+            float maxH = v.h * 0.82f * (0.35f + 0.65f * level);
+            int bars = std::max(28, v.w / 3);
+            text(d, "DIFFUSE TAIL", v.x, c.y + 58, 8, Theme::faint, false, true);
+            hline(d, v.x, (int)baseY, v.w, alphaC(Theme::text, 14));
+            for (int i = 0; i < bars; ++i) {
+                float u = bars > 1 ? i / (float)(bars - 1) : 0.0f;
+                float env = std::exp(-u * (1.0f + (1.0f - size) * 5.5f));
+                float rnd = std::fabs(std::sin(i * 12.9898f + 4.1414f) * 43758.5453f);
+                rnd -= std::floor(rnd);
+                float shimmer = 0.78f + 0.22f * std::sin(masterAnim * 1.7f + i * 0.55f);
+                float h = maxH * env * (0.30f + 0.70f * rnd) * shimmer;
+                int x = v.x + i * (v.w / std::max(1, bars - 1));
+                rfill(d, { x - 2, (int)(baseY - h - 2), 4, (int)(h + 4) }, 2, alphaC(Theme::violet, (int)(12 + 38 * env)));
+                rfill(d, { x - 1, (int)(baseY - h), 2, (int)h }, 1, alphaC(Theme::violet, (int)(35 + 170 * env)));
+            }
+        }
+
+        // ---- knobs
+        {
+            int cy = cards[1].y + cards[1].h - 92;
+            int step = cards[1].w / 3;
+            drawMasterKnob(d, 0, cards[1].x + step / 2, cy, "TIME", Theme::amber);
+            drawMasterKnob(d, 1, cards[1].x + step + step / 2, cy, "FDBK", Theme::amber);
+            drawMasterKnob(d, 2, cards[1].x + step * 2 + step / 2, cy, "LEVEL", Theme::amber);
+            int ry = cards[2].y + cards[2].h - 92;
+            drawMasterKnob(d, 3, cards[2].x + cards[2].w * 30 / 100, ry, "SIZE", Theme::violet);
+            drawMasterKnob(d, 4, cards[2].x + cards[2].w * 70 / 100, ry, "LEVEL", Theme::violet);
+        }
+        text(d, "click / drag / wheel to adjust  /  M or a track row to leave",
+            a.x + 38, a.y + a.h - 24, 8, Theme::faint);
+    }
+
+    void drawMasterKnob(Draw& d, int idx, int cx, int cy, const char* label, Color c)
+    {
+        masterFxRect[idx] = { cx - 44, cy - 44, 88, 104 };
+        float n = fxParam(idx).load();
+        bool hot = masterFxRect[idx].contains(mousePos);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%.0f%%", n * 100.0f);
+        drawKnob(d, cx, cy, 27, n, -1.0f, c, false, label, buf, hot);
+    }
+
+    void drawMasterOverlay(Draw& d)
+    {
+        float lvl = std::clamp(masterMeter.load() * 0.82f, 0.0f, 1.0f);
+        if (lvl > 0.01f) {
+            Color mc = lvl > 0.92f ? Theme::red : (lvl > 0.7f ? Theme::amber : Theme::cyan);
+            fill(d, { masterPanelMeterRect.x, masterPanelMeterRect.y,
+                        (int)(masterPanelMeterRect.w * lvl), masterPanelMeterRect.h }, mc);
+        }
+    }
+
+    // ------------------------------------------------------------ sidebar input
+    void sidebarPressed(Point p, sf::Mouse::Button button, bool shift)
+    {
+        if (cpuRect.contains(p)) { openMonitor(); return; }
+        if (playBtnRect.contains(p)) { transportPlaying = !transportPlaying.load(); chromeDirty = true; return; }
+        if (bpmMinusRect.contains(p)) { transportBpm = std::max(60.0f, transportBpm.load() - (shift ? 10.0f : 1.0f)); chromeDirty = true; return; }
+        if (bpmPlusRect.contains(p)) { transportBpm = std::min(300.0f, transportBpm.load() + (shift ? 10.0f : 1.0f)); chromeDirty = true; return; }
+        if (bpmBoxRect.contains(p)) { transportBpm = std::clamp(transportBpm.load() + (shift ? 10.0f : 1.0f), 60.0f, 300.0f); chromeDirty = true; return; }
+        if (masterFxPillRect.contains(p)) { masterView = true; fullRedraw = true; return; }
+        if (masterVolRect.contains(p)) {
+            masterVolume = std::clamp((p.x - masterVolRect.x) / (float)std::max(1, masterVolRect.w), 0.0f, 1.0f);
+            dragKind = DragMasterVol;
+            chromeDirty = true;
+            return;
+        }
+        for (int i = 0; i < TRACK_COUNT; ++i) {
+            if (trackCogRect[i].contains(p)) { engineMenuTrack = i; fullRedraw = true; return; }
+            if (trackMuteRect[i].contains(p)) { tracks[i]->mute = !tracks[i]->mute; chromeDirty = true; return; }
+            if (trackSoloRect[i].contains(p)) { tracks[i]->solo = !tracks[i]->solo; chromeDirty = true; return; }
+            if (trackVolRect[i].contains(p)) {
+                dragKind = DragVolume;
+                dragTrack = i;
+                tracks[i]->volume = std::clamp((p.x - trackVolRect[i].x) / (float)std::max(1, trackVolRect[i].w), 0.0f, 1.0f);
+                chromeDirty = true;
+                return;
+            }
+            if (trackRowRect[i].contains(p)) {
+                selectedTrack = i;
+                masterView = false;
+                chromeDirty = panelDirty = seqDirty = true;
+                return;
+            }
+        }
+        (void)button;
+    }
+
+    void sidebarWheel(Point p, float dir, bool shift)
+    {
+        for (int i = 0; i < TRACK_COUNT; ++i) {
+            if (trackRowRect[i].contains(p) || trackVolRect[i].contains(p)) {
+                tracks[i]->volume = std::clamp(tracks[i]->volume + dir * 0.05f * (shift ? 4.0f : 1.0f), 0.0f, 1.0f);
+                chromeDirty = true;
+                return;
+            }
+        }
+        if (masterRowRect.contains(p)) {
+            masterVolume = std::clamp(masterVolume.load() + dir * 0.03f * (shift ? 5.0f : 1.0f), 0.0f, 1.0f);
+            chromeDirty = true;
+        }
+    }
+
+    // ------------------------------------------------------------ master input
+    void masterPressed(Point p, sf::Mouse::Button button, bool shift)
+    {
+        if (masterPanelVolRect.contains(p)) {
+            masterVolume = std::clamp((p.x - masterPanelVolRect.x) / (float)std::max(1, masterPanelVolRect.w), 0.0f, 1.0f);
+            dragKind = DragMasterVol;
+            masterDirty = true;
+            return;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (masterFxRect[i].contains(p)) {
+                dragKind = DragMasterKnob;
+                dragFx = i;
+                dragStartY = (float)p.y;
+                dragStartNorm = fxParam(i).load();
+                masterDirty = true;
+                return;
+            }
+        }
+        (void)button;
+        (void)shift;
+    }
+
+    void masterWheel(Point p, float dir, bool shift)
+    {
+        if (masterPanelVolRect.contains(p)) {
+            masterVolume = std::clamp(masterVolume.load() + dir * 0.03f * (shift ? 5.0f : 1.0f), 0.0f, 1.0f);
+            masterDirty = true;
+            return;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (masterFxRect[i].contains(p)) {
+                fxParam(i) = std::clamp(fxParam(i).load() + dir * (shift ? 0.10f : 0.03f), 0.0f, 1.0f);
+                masterDirty = true;
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ sequencer input
+    template <typename Fn>
+    static void withStep(Track& tr, int i, Fn&& fn)
+    {
+        if (tr.type == ENGINE_ACID) fn(tr.acidSeq->steps[i]);
+        else fn(tr.fm4Seq->steps[i]);
+    }
+
+    int seqPatternLen(Track& tr) const
+    {
+        return tr.type == ENGINE_KICK ? Sequencer::STEPS
+                                      : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
+    }
+
+    int seqStepAt(Point p, int& noteOut) const
+    {
+        if (!seqGridRectDraw.contains(p)) return -1;
+        int col = std::clamp((int)((p.x - seqGridRectDraw.x) / seqCellW), 0, 15);
+        if (tracks[selectedTrack.load()]->type == ENGINE_KICK) {
+            int row = std::clamp((int)((p.y - seqGridRectDraw.y) / seqCellH), 0, 3);
+            noteOut = 0;
+            return row * 16 + col;
+        }
+        int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
+        noteOut = std::clamp(seqState[selectedTrack.load()].base + fromBottom, 0, 127);
+        return seqState[selectedTrack.load()].page * 16 + col;
+    }
+
+    // find a note rectangle under the cursor (synth piano roll)
+    bool synthNoteUnder(Point p, int& found) const
+    {
+        if (!seqGridRectDraw.contains(p)) return false;
+        Track& tr = *tracks[selectedTrack.load()];
+        const SeqState& st = seqState[tr.index];
+        int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
+        int note = std::clamp(st.base + fromBottom, 0, 127);
+        float clickCol = (p.x - seqGridRectDraw.x) / seqCellW;
+        int plen = seqPatternLen(tr);
+        for (int i = 0; i < plen; ++i) {
+            if (i / 16 != st.page) continue;
+            bool hit = false;
+            auto test = [&](const auto& steps) {
+                const auto& s = steps[i];
+                if (!s.on || s.note != note) return;
+                float s0 = (float)(i - st.page * 16);
+                if (clickCol >= s0 && clickCol < s0 + s.length) hit = true;
+            };
+            if (tr.type == ENGINE_ACID) test(tr.acidSeq->steps); else test(tr.fm4Seq->steps);
+            if (hit) { found = i; return true; }
+        }
+        return false;
+    }
+
+    void seqPressed(Point p, sf::Mouse::Button button, bool shift)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        SeqState& st = seqState[tr.index];
+
+        if (tr.type != ENGINE_KICK) {
+            if (seqBtn16.contains(p)) { st.page = 0; tr.acidSeq->patternLength = 16; tr.fm4Seq->patternLength = 16; seqDirty = true; return; }
+            if (seqBtn32.contains(p)) { st.page = 1; tr.acidSeq->patternLength = 32; tr.fm4Seq->patternLength = 32; seqDirty = true; return; }
+        }
+        if (seqClear.contains(p)) {
+            if (tr.type == ENGINE_KICK) { for (auto& s : tr.kickSeq->steps) s.on = false; }
+            else if (tr.type == ENGINE_ACID) { for (auto& s : tr.acidSeq->steps) s.on = false; }
+            else { for (auto& s : tr.fm4Seq->steps) s.on = false; }
+            st.edit = -1;
+            seqDirty = true;
+            return;
+        }
+        if (seqTrMinus.contains(p) || seqTrPlus.contains(p)) {
+            int d = seqTrMinus.contains(p) ? -1 : 1;
+            int& t = seqTranspose(tr);
+            int mx = tr.type == ENGINE_KICK ? 24 : 48;
+            t = std::clamp(t + d * (shift ? 12 : 1), -mx, mx);
+            seqDirty = true;
+            return;
+        }
+
+        // ---- edit strip: each click steps the selected value (shift reverses)
+        int edit = st.edit;
+        bool editOk = edit >= 0 && edit < seqPatternLen(tr);
+        if (editOk) {
+            float d = shift ? -1.0f : 1.0f;
+            for (int i = 0; i < 5; ++i) {
+                if (!stripRect[i].contains(p)) continue;
+                if (tr.type == ENGINE_KICK) {
+                    if (i == 0) {
+                        auto& s = tr.kickSeq->steps[edit];
+                        s.note = (int8_t)std::clamp((int)s.note + (int)d, -24, 24);
+                    }
+                    seqDirty = true;
+                    return;
+                }
+                auto editStep = [&](auto& s) {
+                    if (i == 0) { s.note = (uint8_t)std::clamp((int)s.note + (int)d, 0, 127); auditionNote.store(s.note); }
+                    else if (i == 1) s.length = std::clamp(s.length + d * 0.25f, 0.1f, 8.0f);
+                    else if (i == 2) s.velocity = std::clamp(s.velocity + d * 0.1f, 0.0f, 1.0f);
+                    else if (i == 3) s.slide = !s.slide;
+                    else s.accent = !s.accent;
+                };
+                if (tr.type == ENGINE_ACID) editStep(tr.acidSeq->steps[edit]);
+                else editStep(tr.fm4Seq->steps[edit]);
+                seqDirty = true;
+                return;
+            }
+        }
+
+        if (seqScrollRect.contains(p)) { synthDragScroll = true; synthDragTrack = tr.index; return; }
+
+        int noteOut = 0;
+        int step = seqStepAt(p, noteOut);
+        if (step < 0) return;
+
+        if (tr.type == ENGINE_KICK) {
+            st.edit = step;
+            auto& s = tr.kickSeq->steps[step];
+            if (button == sf::Mouse::Right) { s.on = false; s.note = 0; seqPainting = false; }
+            else { s.on = !s.on; seqPaintOn = s.on; seqPainting = true; }
+            seqDirty = true;
+            return;
+        }
+
+        // synth piano roll
+        if (button == sf::Mouse::Right) {
+            int found = 0;
+            if (synthNoteUnder(p, found)) {
+                auto del = [&](auto& steps) {
+                    auto& s = steps[found];
+                    if (shift) s.accent = !s.accent;
+                    else { s.on = false; if (st.edit == found) st.edit = -1; }
+                };
+                if (tr.type == ENGINE_ACID) del(tr.acidSeq->steps);
+                else del(tr.fm4Seq->steps);
+            }
+            seqDirty = true;
+            return;
+        }
+        // left button
+        int found = 0;
+        if (synthNoteUnder(p, found)) {
+            bool toggled = false;
+            withStep(tr, found, [&](auto& s) {
+                if (shift) { s.slide = !s.slide; toggled = true; return; }
+                st.edit = found;
+                synthDragStep = found;
+                synthDragTrack = tr.index;
+                float rightX = seqGridRectDraw.x + (found % 16 + s.length) * seqCellW;
+                synthDragLen = std::fabs(p.x - rightX) < 12.0f;
+                if (!synthDragLen) auditionNote.store(s.note);
+            });
+            if (toggled) { seqDirty = true; return; }
+        } else {
+            int idx = st.page * 16 + (int)((p.x - seqGridRectDraw.x) / seqCellW);
+            if (idx >= 0 && idx < seqPatternLen(tr)) {
+                withStep(tr, idx, [&](auto& s) {
+                    s.on = true;
+                    s.note = (uint8_t)noteOut;
+                    s.length = 0.85f;
+                    s.velocity = 0.8f;
+                });
+                st.edit = idx;
+                synthDragStep = idx;
+                synthDragTrack = tr.index;
+                synthDragLen = false;
+                auditionNote.store(noteOut);
+            }
+        }
+        seqDirty = true;
+    }
+
+    void seqPaint(Point p)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        int noteOut = 0;
+        int step = seqStepAt(p, noteOut);
+        if (step < 0) return;
+        if (tr.type == ENGINE_KICK) {
+            tr.kickSeq->steps[step].on = seqPaintOn;
+            seqDirty = true;
+            return;
+        }
+        withStep(tr, step, [&](auto& s) {
+            if (seqPaintOn) {
+                s.on = true;
+                s.note = (uint8_t)noteOut;
+                if (s.velocity < 0.1f) s.velocity = 0.8f;
+            } else {
+                s.on = false;
+            }
+        });
+        seqDirty = true;
+    }
+
+    void seqMoved(Point p, bool shift)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        SeqState& st = seqState[tr.index];
+        if (synthDragScroll) {
+            float t = std::clamp((p.y - seqScrollRect.y) / (float)std::max(1, seqScrollRect.h), 0.0f, 1.0f);
+            st.base = std::clamp(127 - 25 - (int)(t * (128 - 25)), 0, 127 - 25);
+            seqDirty = true;
+            return;
+        }
+        if (synthDragTrack >= 0 && synthDragStep >= 0 && synthDragStep < seqPatternLen(*tracks[synthDragTrack])) {
+            withStep(tr, synthDragStep, [&](auto& s) {
+                if (synthDragLen) {
+                    float leftX = seqGridRectDraw.x + (synthDragStep % 16) * seqCellW;
+                    s.length = std::clamp((p.x - leftX) / seqCellW, 0.2f, 8.0f);
+                } else {
+                    int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
+                    int note = std::clamp(st.base + fromBottom, 0, 127);
+                    if (s.note != note) { s.note = (uint8_t)note; auditionNote.store(note); }
+                }
+            });
+            seqDirty = true;
+        }
+        (void)shift;
+    }
+
+    void seqWheel(Point p, float delta, bool shift)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        SeqState& st = seqState[tr.index];
+        bool alt = sf::Keyboard::isKeyPressed(sf::Keyboard::LAlt) || sf::Keyboard::isKeyPressed(sf::Keyboard::RAlt);
+        int dir = delta > 0 ? 1 : -1;
+
+        if (seqTrMinus.contains(p) || seqTrBox.contains(p) || seqTrPlus.contains(p)) {
+            int& t = seqTranspose(tr);
+            int mx = tr.type == ENGINE_KICK ? 24 : 48;
+            t = std::clamp(t + dir * (shift ? 12 : 1), -mx, mx);
+            seqDirty = true;
+            return;
+        }
+
+        bool editOk = st.edit >= 0 && st.edit < seqPatternLen(tr);
+        if (editOk) {
+            for (int i = 0; i < 5; ++i) {
+                if (!stripRect[i].contains(p)) continue;
+                if (tr.type == ENGINE_KICK) {
+                    if (i == 0) {
+                        auto& s = tr.kickSeq->steps[st.edit];
+                        s.note = (int8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), -24, 24);
+                    }
+                    seqDirty = true;
+                    return;
+                }
+                auto wheelStep = [&](auto& s) {
+                    if (i == 0) { s.note = (uint8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), 0, 127); auditionNote.store(s.note); }
+                    else if (i == 1) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f);
+                    else if (i == 2) s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f);
+                    else if (i == 3) s.slide = !s.slide;
+                    else s.accent = !s.accent;
+                };
+                if (tr.type == ENGINE_ACID) wheelStep(tr.acidSeq->steps[st.edit]);
+                else wheelStep(tr.fm4Seq->steps[st.edit]);
+                seqDirty = true;
+                return;
+            }
+        }
+
+        if (tr.type == ENGINE_KICK) {
+            int noteOut = 0;
+            int step = seqStepAt(p, noteOut);
+            if (step < 0) return;
+            auto& s = tr.kickSeq->steps[step];
+            s.note = (int8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), -24, 24);
+            seqDirty = true;
+            return;
+        }
+
+        if (seqScrollRect.contains(p)) {
+            st.base = std::clamp(st.base + dir * (shift ? 12 : 1), 0, 127 - 25);
+            seqDirty = true;
+            return;
+        }
+        if (!seqGridRectDraw.contains(p)) return;
+        int found = 0;
+        if (synthNoteUnder(p, found)) {
+            st.edit = found;
+            withStep(tr, found, [&](auto& s) {
+                if (alt) s.slide = !s.slide;
+                else if (shift) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f);
+                else s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f);
+            });
+            seqDirty = true;
+            return;
+        }
+        st.base = std::clamp(st.base + dir * (shift ? 12 : 1), 0, 127 - 25);
+        seqDirty = true;
+    }
+
+    void seqKey(sf::Keyboard::Key k)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        SeqState& st = seqState[tr.index];
+        if (tr.type == ENGINE_KICK) return;
+        if (k == sf::Keyboard::Tab) {
+            st.page = 1 - st.page;
+            tr.acidSeq->patternLength = (st.page + 1) * 16;
+            tr.fm4Seq->patternLength = (st.page + 1) * 16;
+            seqDirty = true;
+            return;
+        }
+        if (st.edit < 0 || st.edit >= seqPatternLen(tr)) return;
+        withStep(tr, st.edit, [&](auto& s) {
+            if (k == sf::Keyboard::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
+            else if (k == sf::Keyboard::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }
+            else if (k == sf::Keyboard::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, 8.0f);
+            else if (k == sf::Keyboard::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, 8.0f);
+        });
+        seqDirty = true;
+    }
+
+    int& seqTranspose(Track& tr)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickSeq->transpose;
+        if (tr.type == ENGINE_ACID) return tr.acidSeq->transpose;
+        return tr.fm4Seq->transpose;
+    }
+
+    void triggerAudition(Track& tr, int note)
+    {
+        (void)tr;
+        auditionNote.store(note);
     }
 
     std::atomic<float>& fxParam(int i)
@@ -2077,915 +2905,167 @@ private:
         }
     }
 
-    void sidebarPressed(sf::Vector2f p, sf::Mouse::Button button, bool shift)
+    // ------------------------------------------------------------ system monitor
+    void drawModal(Draw& d)
     {
-        // engine cog menu handling first
-        if (engineMenuTrack >= 0) {
-            for (int i = 0; i < ENGINE_COUNT; ++i) {
-                if (engineDropItemRect[i].contains(p)) {
-                    std::lock_guard<std::mutex> lock(audioMutex);
-                    tracks[engineMenuTrack]->setType(i);
-                    engineMenuTrack = -1;
-                    return;
-                }
+        Box a = layout.content;
+        int w = std::clamp((int)(a.w * 0.62f), 520, 900);
+        int h = std::clamp((int)(a.h * 0.66f), 380, 700);
+        modalRect = { a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h };
+        rfill(d, modalRect, 10, Color { 16, 18, 24, 255 });
+        rstroke(d, modalRect, 10, Theme::cyan);
+        text(d, "SYSTEM MONITOR", modalRect.x + 16, modalRect.y + 12, 16, Theme::text, false, true);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "CPU %.0f%%   SYS %.0f%%   RAM %.0f MB", cpuUsage.load(), sysCpuAvg, procRamMb);
+        text(d, buf, modalRect.x + 16, modalRect.y + 36, 8, Theme::muted);
+        text(d, "click outside or Esc to close", modalRect.x + 16, modalRect.y + modalRect.h - 16, 8, Theme::faint);
+
+        // per-core load grid
+        int cores = (int)coreCpuPct.size();
+        int cy0 = modalRect.y + 58;
+        int y = cy0;
+        if (cores > 0) {
+            int cols = std::min(cores, 12);
+            int rows = (cores + cols - 1) / cols;
+            float gap = 6.0f;
+            float cw = (modalRect.w - 24 - gap * (cols - 1)) / cols;
+            for (int i = 0; i < cores; ++i) {
+                int rr = i / cols, cc = i % cols;
+                Box b { modalRect.x + 12 + (int)(cc * (cw + gap)), cy0 + (int)(rr * 26), (int)cw, 18 };
+                rfill(d, b, 3, Theme::cell);
+                float lvl = std::clamp(coreCpuPct[i] / 100.0f, 0.0f, 1.0f);
+                fill(d, { b.x, b.y + b.h - (int)(b.h * lvl), b.w, (int)(b.h * lvl) }, loadCol(lvl));
+                snprintf(buf, sizeof(buf), "%d", i);
+                text(d, buf, b.x + 2, b.y + 2, 8, Theme::faint);
             }
-            bool onCog = false;
-            for (int i = 0; i < TRACK_COUNT; ++i) if (trackCogRect[i].contains(p)) onCog = true;
-            if (!onCog) { engineMenuTrack = -1; return; }
-        }
-        for (int i = 0; i < TRACK_COUNT; ++i) {
-            if (trackCogRect[i].contains(p)) { engineMenuTrack = (engineMenuTrack == i) ? -1 : i; return; }
+            y = cy0 + rows * 26 + 8;
+            snprintf(buf, sizeof(buf), "%d CORES  -  %.0f%%", cores, sysCpuAvg);
+            text(d, buf, modalRect.x + 14, y - 4, 8, Theme::muted, false, true);
+            y += 8;
         }
 
-        if (playBtnRect.contains(p)) { transportPlaying = !transportPlaying.load(); return; }
-        if (bpmMinusRect.contains(p)) { transportBpm = std::max(60.0f, transportBpm.load() - (shift ? 10.0f : 1.0f)); return; }
-        if (bpmPlusRect.contains(p)) { transportBpm = std::min(300.0f, transportBpm.load() + (shift ? 10.0f : 1.0f)); return; }
-        if (bpmBoxRect.contains(p)) { transportBpm = std::clamp(transportBpm.load() + (shift ? 10.0f : 1.0f), 60.0f, 300.0f); return; }
-
-        if (masterViewBtnRect.contains(p)) { masterView = true; return; }
-        for (int i = 0; i < TRACK_COUNT; ++i) {
-            if (trackMuteRect[i].contains(p)) { tracks[i]->mute = !tracks[i]->mute; return; }
-            if (trackSoloRect[i].contains(p)) { tracks[i]->solo = !tracks[i]->solo; return; }
-            if (trackVolRect[i].contains(p)) {
-                dragSidebarVol = i;
-                float tv = std::clamp((p.x - trackVolRect[i].left) / trackVolRect[i].width, 0.0f, 1.0f);
-                tracks[i]->volume = tv;
-                return;
-            }
-            if (trackRowRect[i].contains(p)) { selectedTrack = i; masterView = false; return; }
+        int rowH = 20;
+        int maxRows = (modalRect.y + modalRect.h - 24 - y) / rowH;
+        for (int i = 0; i < (int)threads.size() && i < maxRows; ++i) {
+            const ThreadInfo& th = threads[i];
+            Box r { modalRect.x + 12, y, modalRect.w - 24, rowH - 2 };
+            rfill(d, r, 4, Theme::card);
+            text(d, th.name + " #" + std::to_string(th.tid), r.x + 8, r.y + 5, 8, Theme::text);
+            Box bar { r.x + r.w - 200, r.y + 7, 120, 6 };
+            fill(d, bar, Theme::cell);
+            float lvl = std::clamp(th.cpu / 100.0f, 0.0f, 1.0f);
+            Color c = lvl > 0.85f ? Theme::red : (lvl > 0.6f ? Theme::amber : Theme::cyan);
+            fill(d, { bar.x, bar.y, (int)(bar.w * lvl), bar.h }, c);
+            snprintf(buf, sizeof(buf), "%.0f%%", th.cpu);
+            textR(d, buf, r.x + r.w - 8, r.y + 5, 8, Theme::text);
+            y += rowH;
         }
-        if (masterVolRect.contains(p)) {
-            float tv = std::clamp((p.x - masterVolRect.left) / masterVolRect.width, 0.0f, 1.0f);
-            masterVolume = tv;
-            dragMasterVol = true;
-            return;
-        }
-        (void)button;
-    }
-
-    void sidebarVolDrag(sf::Vector2f p)
-    {
-        if (dragSidebarVol < 0 || dragSidebarVol >= TRACK_COUNT) return;
-        float tv = std::clamp((p.x - trackVolRect[dragSidebarVol].left) / trackVolRect[dragSidebarVol].width, 0.0f, 1.0f);
-        tracks[dragSidebarVol]->volume = tv;
-    }
-
-    void masterVolDrag(sf::Vector2f p)
-    {
-        float tv = std::clamp((p.x - masterVolRect.left) / masterVolRect.width, 0.0f, 1.0f);
-        masterVolume = tv;
-    }
-
-    void sidebarWheel(sf::Vector2f p, float delta, bool shift)
-    {
-        for (int i = 0; i < TRACK_COUNT; ++i) {
-            if (trackRowRect[i].contains(p) || trackVolRect[i].contains(p)) {
-                tracks[i]->volume = std::clamp(tracks[i]->volume + (delta > 0 ? 0.05f : -0.05f) * (shift ? 4.0f : 1.0f), 0.0f, 1.0f);
-                return;
-            }
-        }
-        if (masterViewBtnRect.contains(p)) {
-            masterVolume = std::clamp(masterVolume.load() + (delta > 0 ? 0.03f : -0.03f) * (shift ? 5.0f : 1.0f), 0.0f, 1.0f);
-            return;
-        }
-        if (bpmBoxRect.contains(p) || bpmMinusRect.contains(p) || bpmPlusRect.contains(p)) {
-            transportBpm = std::clamp(transportBpm.load() + (delta > 0 ? 1.0f : -1.0f) * (shift ? 10.0f : 1.0f), 60.0f, 300.0f);
-            return;
-        }
-    }
-
-    void fxDragSidebar(sf::Vector2f p)
-    {
-        if (dragFx == FxNone) return;
-        int i = (int)dragFx - (int)FxDelayTime;
-        if (i < 0 || i >= FX_KNOBS) return;
-        float v = std::clamp(dragFxStart + (dragFxY - p.y) / 150.0f, 0.0f, 1.0f);
-        fxParam(i) = v;
-    }
-
-
-    struct SeqGeom {
-        sf::FloatRect card, len16, len32, trMinus, trBox, trPlus, clear;
-        sf::FloatRect editNote, editLen, editVel, editSlide, editAccent;
-        float left, top, w, h, colW, rowH;
-        int cols, lo, hi;
-        bool editStrip = false;
-    };
-
-    SeqGeom seqGeom(Track& tr)
-    {
-        SeqGeom g;
-        g.card = layout.seq;
-        float toolY = layout.seq.top + 28.0f;
-        g.len16 = { layout.seq.left + 12, toolY, 38, 20 };
-        g.len32 = { layout.seq.left + 54, toolY, 38, 20 };
-        g.clear = { layout.seq.left + layout.seq.width - 58, toolY, 46, 20 };
-        g.trPlus = { g.clear.left - 12 - 20, toolY, 20, 20 };
-        g.trBox = { g.trPlus.left - 4 - 46, toolY, 46, 20 };
-        g.trMinus = { g.trBox.left - 4 - 20, toolY, 20, 20 };
-
-        // edit strip on its own row, so it is available at every width
-        g.editStrip = true;
-        {
-            float ew = (layout.seq.width - 24.0f - 4 * 6.0f) / 5.0f;
-            float ex = layout.seq.left + 12.0f;
-            float ey = toolY + 25.0f;
-            g.editNote = { ex, ey, ew, 18 }; ex += ew + 6;
-            g.editLen = { ex, ey, ew, 18 }; ex += ew + 6;
-            g.editVel = { ex, ey, ew, 18 }; ex += ew + 6;
-            g.editSlide = { ex, ey, ew, 18 }; ex += ew + 6;
-            g.editAccent = { ex, ey, ew, 18 };
-        }
-
-        g.top = layout.seq.top + 88.0f;
-        g.h = layout.seq.height - 96.0f;
-        g.left = layout.seq.left + 12.0f;
-        g.w = layout.seq.width - 24.0f;
-
-        if (tr.type == ENGINE_KICK) {
-            g.cols = 16;
-        } else {
-            g.left += 34.0f;
-            g.w -= 34.0f;
-            g.cols = tr.type == ENGINE_ACID
-                ? std::clamp(tr.acidSeq->patternLength, 1, AcidSequencer::STEPS)
-                : std::clamp(tr.fm4Seq->patternLength, 1, Fm4Sequencer::STEPS);
-        }
-        g.colW = g.w / g.cols;
-
-        if (tr.type == ENGINE_KICK) {
-            g.lo = -24;
-            g.hi = 24;
-            g.rowH = g.h / 4.0f;
-        } else {
-            g.lo = 127;
-            g.hi = 0;
-            if (tr.type == ENGINE_ACID) {
-                for (int i = 0; i < g.cols; ++i)
-                    if (tr.acidSeq->steps[i].on) {
-                        g.lo = std::min(g.lo, (int)tr.acidSeq->steps[i].note);
-                        g.hi = std::max(g.hi, (int)tr.acidSeq->steps[i].note);
-                    }
-            } else {
-                for (int i = 0; i < g.cols; ++i)
-                    if (tr.fm4Seq->steps[i].on) {
-                        g.lo = std::min(g.lo, (int)tr.fm4Seq->steps[i].note);
-                        g.hi = std::max(g.hi, (int)tr.fm4Seq->steps[i].note);
-                    }
-            }
-            if (g.hi < g.lo) { g.lo = 36; g.hi = 48; }
-            if (g.hi - g.lo < 12) { int m = (g.lo + g.hi) / 2; g.lo = m - 6; g.hi = m + 6; }
-            // fill the tall right-hand panel with a useful octave range
-            int minRows = std::max(12, (int)(g.h / 24.0f));
-            int rows = g.hi - g.lo + 1;
-            if (rows < minRows) {
-                int extra = minRows - rows;
-                g.lo -= extra / 2;
-                g.hi += extra - extra / 2;
-            }
-            g.lo = std::max(0, g.lo);
-            g.hi = std::min(127, g.hi);
-            g.rowH = g.h / std::max(1, g.hi - g.lo + 1);
-        }
-        return g;
-    }
-
-    int& seqTranspose(Track& tr)
-    {
-        if (tr.type == ENGINE_KICK) return tr.kickSeq->transpose;
-        if (tr.type == ENGINE_ACID) return tr.acidSeq->transpose;
-        return tr.fm4Seq->transpose;
-    }
-
-    int seqTransposeMax(Track& tr) { return tr.type == ENGINE_KICK ? 24 : 48; }
-
-    static const char* noteName(int n)
-    {
-        static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
-        static char buf[12];
-        snprintf(buf, sizeof(buf), "%s%d", names[((n % 12) + 12) % 12], n / 12 - 1);
-        return buf;
-    }
-
-    // ---------------------------------------------------------------- synth piano roll
-    // Shared grid (Acid32 look) + Fm4 sequencer interaction model. It is
-    // templated over AcidSequencer/Fm4Sequencer, whose step structs share the
-    // same fields (on/note/velocity/accent/slide/length).
-    struct SynthSeqState { int page = 0; int edit = -1; int base = 30; };
-    SynthSeqState synthSeqState[TRACK_COUNT];
-
-    struct SynthGeom {
-        sf::FloatRect card, page0, page1, clear, editNote, editLen, editVel, editSlide, editAccent, grid, scroll;
-        float cellW, cellH;
-    };
-
-    SynthGeom synthGeom()
-    {
-        SynthGeom g;
-        sf::FloatRect pr = layout.seq;
-        g.card = pr;
-        g.page0 = { pr.left + 150.0f, pr.top + 8.0f, 30.0f, 18.0f };
-        g.page1 = { pr.left + 184.0f, pr.top + 8.0f, 30.0f, 18.0f };
-        g.clear = { pr.left + pr.width - 54.0f, pr.top + 8.0f, 42.0f, 18.0f };
-        float ew = (pr.width - 24.0f - 4 * 6.0f) / 5.0f;
-        float ex = pr.left + 12.0f, ey = pr.top + 31.0f;
-        g.editNote = { ex, ey, ew, 18 }; ex += ew + 6;
-        g.editLen = { ex, ey, ew, 18 }; ex += ew + 6;
-        g.editVel = { ex, ey, ew, 18 }; ex += ew + 6;
-        g.editSlide = { ex, ey, ew, 18 }; ex += ew + 6;
-        g.editAccent = { ex, ey, ew, 18 };
-        g.grid = { pr.left + 54.0f, pr.top + 66.0f, pr.width - 74.0f, pr.height - 94.0f };
-        g.scroll = { pr.left + pr.width - 12.0f, g.grid.top, 8.0f, g.grid.height };
-        g.cellW = g.grid.width / 16.0f;
-        g.cellH = g.grid.height / 25.0f;
-        return g;
-    }
-
-    template <typename Seq>
-    static int& synthPatternLength(Seq& seq) { return seq.patternLength; }
-
-    template <typename Seq>
-    void synthResetPage(Seq& seq, SynthSeqState& st)
-    {
-        if (synthPatternLength(seq) <= 16) st.page = 0;
-    }
-
-    static bool synthBlackKey(int midi)
-    {
-        int k = ((midi % 12) + 12) % 12;
-        return k == 1 || k == 3 || k == 6 || k == 8 || k == 10;
-    }
-
-    template <typename Seq>
-    void drawSynthSeq(sf::RenderTarget& t, Seq& seq, Track& tr, sf::Vector2f mouse)
-    {
-        SynthGeom g = synthGeom();
-        SynthSeqState& st = synthSeqState[tr.index];
-        synthResetPage(seq, st);
-        const sf::Color noteCol(230, 255, 40);
-        const sf::Color accentCol(255, 176, 64);
-        const sf::Color slideCol(56, 212, 255);
-
-        rrect(t, g.card, 0, sf::Color(14, 16, 21));
-        rrect(t, { g.card.left + 12, g.card.top, g.card.width - 24, 3 }, 1.5f, alpha(noteCol, 110));
-
-        label(t, "SEQUENCER", g.card.left + 12, g.card.top + 7, 10, Theme::text, false, true, 1.8f);
-        char info[64];
-        snprintf(info, sizeof(info), "%s  -  %d STEPS", engineName(tr.type), synthPatternLength(seq));
-        label(t, info, g.card.left + 90, g.card.top + 9, 7, Theme::muted, false, false, 0.8f);
-
-        auto tab = [&](sf::FloatRect r, const char* s, bool active) {
-            bool hot = r.contains(mouse);
-            rrect(t, r, 6.0f, active ? noteCol : (hot ? sf::Color(40, 43, 54) : Theme::card), Theme::cardLine);
-            label(t, s, r.left + r.width * 0.5f, r.top + 4, 8, active ? sf::Color(14, 14, 18) : Theme::muted, true, true, 0.6f);
-        };
-        tab(g.page0, "16", st.page == 0);
-        tab(g.page1, "32", st.page == 1);
-        rrect(t, g.clear, 6.0f, Theme::card, Theme::cardLine);
-        label(t, "CLEAR", g.clear.left + g.clear.width * 0.5f, g.clear.top + 5, 7, Theme::text, true, true, 0.6f);
-
-        // edit strip
-        auto editBox = [&](sf::FloatRect r, const char* s, bool active, sf::Color acc) {
-            bool hot = r.contains(mouse);
-            rrect(t, r, 6.0f, active ? acc : (hot ? sf::Color(40, 43, 54) : Theme::cell), Theme::cardLine);
-            label(t, s, r.left + r.width * 0.5f, r.top + 4, 7, active ? sf::Color(12, 12, 14) : Theme::text, true, true, 0.4f);
-        };
-        if (st.edit >= 0 && st.edit < synthPatternLength(seq)) {
-            auto& s = seq.steps[st.edit];
-            char b[24];
-            snprintf(b, sizeof(b), "%s", getMidiNoteName(s.note));
-            editBox(g.editNote, b, s.on, tr.color);
-            snprintf(b, sizeof(b), "L %.2f", s.length);
-            editBox(g.editLen, b, false, noteCol);
-            snprintf(b, sizeof(b), "V %d", (int)std::lround(s.velocity * 100.0f));
-            editBox(g.editVel, b, false, noteCol);
-            editBox(g.editSlide, "SLIDE", s.slide, slideCol);
-            editBox(g.editAccent, "ACC", s.accent, accentCol);
-        } else {
-            editBox(g.editNote, "NOTE", false, noteCol);
-            editBox(g.editLen, "LEN", false, noteCol);
-            editBox(g.editVel, "VEL", false, noteCol);
-            editBox(g.editSlide, "SLIDE", false, slideCol);
-            editBox(g.editAccent, "ACC", false, accentCol);
-        }
-
-        // grid (Acid32 look)
-        rrect(t, g.grid, 8.0f, sf::Color(13, 14, 18), Theme::cardLine);
-        for (int row = 0; row < 25; ++row) {
-            int midi = st.base + (25 - 1 - row);
-            float y = g.grid.top + row * g.cellH;
-            if (synthBlackKey(midi)) {
-                sf::RectangleShape bg({ g.grid.width, g.cellH });
-                bg.setPosition(g.grid.left, y);
-                bg.setFillColor(sf::Color(18, 19, 25));
-                t.draw(bg);
-            }
-            bool isC = (midi % 12) == 0;
-            rrect(t, { g.grid.left, y + g.cellH, g.grid.width, 1 }, 0, isC ? sf::Color(255, 255, 255, 25) : sf::Color(255, 255, 255, 8));
-            label(t, getMidiNoteName(midi), g.grid.left - 6, y + g.cellH * 0.5f - 4, isC ? 8 : 7,
-                  isC ? noteCol : (synthBlackKey(midi) ? Theme::faint : Theme::muted), true, isC);
-        }
-        for (int col = 0; col < 16; ++col) {
-            float x = g.grid.left + col * g.cellW;
-            bool down = (col % 4) == 0;
-            rrect(t, { x, g.grid.top, 1, g.grid.height }, 0, down ? sf::Color(255, 255, 255, 25) : sf::Color(255, 255, 255, 8));
-        }
-
-        // notes
-        int startStep = st.page * 16;
-        for (int i = 0; i < synthPatternLength(seq); ++i) {
-            const auto& s = seq.steps[i];
-            if (!s.on) continue;
-            float col = (float)(i - startStep);
-            if (col + s.length <= 0.0f || col >= 16.0f) continue;
-            int off = (int)s.note - st.base;
-            if (off < 0 || off >= 25) continue;
-            float row = (float)(25 - 1 - off);
-            float nx = g.grid.left + col * g.cellW + 1.0f;
-            float ny = g.grid.top + row * g.cellH + 1.0f;
-            float nw = std::max(6.0f, s.length * g.cellW - 2.0f);
-            float nh = std::max(4.0f, g.cellH - 2.0f);
-            if (nx < g.grid.left) { nw -= (g.grid.left - nx); nx = g.grid.left; }
-            if (nx + nw > g.grid.left + g.grid.width) nw = (g.grid.left + g.grid.width) - nx;
-            sf::Color c = s.accent ? accentCol : (s.slide ? slideCol : noteCol);
-            rrect(t, { nx, ny, nw, nh }, 3.0f, alpha(c, 70));
-            float vh = std::clamp(nh * s.velocity, 2.0f, nh);
-            rrect(t, { nx, ny + (nh - vh), nw, vh }, 3.0f, c);
-            bool sel = (st.edit == i);
-            rrect(t, { nx, ny, nw, nh }, 3.0f, sf::Color::Transparent, sel ? sf::Color::White : alpha(c, 180));
-            if (s.slide && nw > 16.0f)
-                label(t, ">", nx + nw - 7, ny + nh * 0.5f - 5, 8, sf::Color(14, 14, 18), true, true);
-        }
-
-        // scrollbar
-        rrect(t, g.scroll, 4.0f, sf::Color(20, 22, 28), Theme::cardLine);
-        int total = 128, view = 25;
-        int scrollable = std::max(1, total - view);
-        float th = std::max(18.0f, g.scroll.height * view / (float)total);
-        float tp = std::clamp((127 - view - st.base) / (float)scrollable, 0.0f, 1.0f);
-        rrect(t, { g.scroll.left, g.scroll.top + tp * (g.scroll.height - th), g.scroll.width, th }, 4.0f, noteCol, noteCol);
-        for (int n = 0; n <= 120; n += 12) {
-            float ty = g.scroll.top + (127 - view - n) / (float)scrollable * (g.scroll.height - th) + th * 0.5f;
-            rrect(t, { g.scroll.left - 2, ty, 4, 1 }, 0, sf::Color(255, 255, 255, 30));
-        }
-    }
-
-    template <typename Seq>
-    int synthStepAt(Seq& seq, SynthGeom& g, SynthSeqState& st, sf::Vector2f p, int& noteOut)
-    {
-        if (!g.grid.contains(p)) return -1;
-        float cellW = g.grid.width / 16.0f;
-        float cellH = g.grid.height / 25.0f;
-        int col = std::clamp((int)((p.x - g.grid.left) / cellW), 0, 15);
-        int step = st.page * 16 + col;
-        if (step < 0 || step >= synthPatternLength(seq)) return -1;
-        int fromBottom = (int)((g.grid.top + g.grid.height - p.y) / cellH);
-        noteOut = std::clamp(st.base + fromBottom, 0, 127);
-
-        // find an existing note rectangle under the cursor
-        float clickCol = (p.x - g.grid.left) / cellW;
-        for (int i = 0; i < synthPatternLength(seq); ++i) {
-            const auto& s = seq.steps[i];
-            if (!s.on || s.note != noteOut) continue;
-            float s0 = (float)(i - st.page * 16);
-            if (i / 16 == st.page && clickCol >= s0 && clickCol < s0 + s.length) return i;
-        }
-        return step;
-    }
-
-    template <typename Seq>
-    bool synthNoteUnder(Seq& seq, SynthGeom& g, SynthSeqState& st, sf::Vector2f p, int& found)
-    {
-        if (!g.grid.contains(p)) return false;
-        float cellW = g.grid.width / 16.0f;
-        float cellH = g.grid.height / 25.0f;
-        int fromBottom = (int)((g.grid.top + g.grid.height - p.y) / cellH);
-        int note = std::clamp(st.base + fromBottom, 0, 127);
-        float clickCol = (p.x - g.grid.left) / cellW;
-        for (int i = 0; i < synthPatternLength(seq); ++i) {
-            const auto& s = seq.steps[i];
-            if (!s.on || s.note != note) continue;
-            float s0 = (float)(i - st.page * 16);
-            if (i / 16 == st.page && clickCol >= s0 && clickCol < s0 + s.length) { found = i; return true; }
-        }
-        return false;
-    }
-
-    template <typename Seq>
-    void synthSeqPressed(Seq& seq, Track& tr, sf::Vector2f p, sf::Mouse::Button button, bool shift)
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SynthGeom g = synthGeom();
-        SynthSeqState& st = synthSeqState[tr.index];
-        synthResetPage(seq, st);
-
-        if (button == sf::Mouse::Left) {
-            if (g.page0.contains(p)) { st.page = 0; synthPatternLength(seq) = 16; return; }
-            if (g.page1.contains(p)) { st.page = 1; synthPatternLength(seq) = 32; return; }
-            if (g.clear.contains(p)) { for (int i = 0; i < 32; ++i) seq.steps[i].on = false; return; }
-            if (g.scroll.contains(p)) { synthDragScroll = true; synthDragTrack = tr.index; return; }
-            if (st.edit >= 0 && st.edit < synthPatternLength(seq)) {
-                auto& s = seq.steps[st.edit];
-                if (g.editSlide.contains(p)) { s.slide = !s.slide; return; }
-                if (g.editAccent.contains(p)) { s.accent = !s.accent; return; }
-            }
-            int note = 0;
-            int step = synthStepAt(seq, g, st, p, note);
-            if (step >= 0) {
-                int found = -1;
-                if (synthNoteUnder(seq, g, st, p, found)) {
-                    if (shift) { seq.steps[found].slide = !seq.steps[found].slide; return; }
-                    st.edit = found;
-                    synthDragStep = found;
-                    synthDragTrack = tr.index;
-                    float cellW = g.grid.width / 16.0f;
-                    float rightX = g.grid.left + (found % 16 + seq.steps[found].length) * cellW;
-                    synthDragLen = std::abs(p.x - rightX) < 12.0f;
-                    if (!synthDragLen) auditionNote.store(seq.steps[found].note);
-                } else {
-                    int idx = st.page * 16 + (int)((p.x - g.grid.left) / g.cellW);
-                    if (idx >= 0 && idx < 32) {
-                        auto& s = seq.steps[idx];
-                        s.on = true;
-                        s.note = (uint8_t)note;
-                        s.length = 0.85f;
-                        s.velocity = 0.8f;
-                        st.edit = idx;
-                        synthDragStep = idx;
-                        synthDragTrack = tr.index;
-                        synthDragLen = false;
-                        auditionNote.store(note);
-                    }
-                }
-            }
-        } else if (button == sf::Mouse::Right) {
-            int found = 0;
-            if (synthNoteUnder(seq, g, st, p, found)) {
-                if (shift) seq.steps[found].accent = !seq.steps[found].accent;
-                else { seq.steps[found].on = false; if (st.edit == found) st.edit = -1; }
-            }
-        }
-    }
-
-    template <typename Seq>
-    void synthSeqMoved(Seq& seq, Track& tr, sf::Vector2f p, bool shift)
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SynthGeom g = synthGeom();
-        SynthSeqState& st = synthSeqState[tr.index];
-        (void)shift;
-        if (synthDragScroll) {
-            float t = std::clamp((p.y - g.scroll.top) / g.scroll.height, 0.0f, 1.0f);
-            st.base = std::clamp(127 - 25 - (int)(t * (128 - 25)), 0, 127 - 25);
-            return;
-        }
-        if (synthDragStep >= 0 && synthDragStep < synthPatternLength(seq)) {
-            auto& s = seq.steps[synthDragStep];
-            float cellW = g.grid.width / 16.0f;
-            if (synthDragLen) {
-                float leftX = g.grid.left + (synthDragStep % 16) * cellW;
-                s.length = std::clamp((p.x - leftX) / cellW, 0.2f, 8.0f);
-            } else {
-                int fromBottom = (int)((g.grid.top + g.grid.height - p.y) / g.cellH);
-                int note = std::clamp(st.base + fromBottom, 0, 127);
-                if (s.note != note) { s.note = (uint8_t)note; auditionNote.store(note); }
-            }
-        }
-    }
-
-    void synthSeqReleased()
-    {
-        synthDragStep = -1;
-        synthDragLen = false;
-        synthDragScroll = false;
-        synthDragTrack = -1;
-    }
-
-    template <typename Seq>
-    void synthSeqWheel(Seq& seq, Track& tr, sf::Vector2f p, float delta, bool shift, bool alt)
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SynthGeom g = synthGeom();
-        SynthSeqState& st = synthSeqState[tr.index];
-        int dir = delta > 0 ? 1 : -1;
-
-        if (st.edit >= 0 && st.edit < synthPatternLength(seq)) {
-            auto& s = seq.steps[st.edit];
-            if (g.editNote.contains(p)) { s.note = (uint8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), 0, 127); auditionNote.store(s.note); return; }
-            if (g.editLen.contains(p)) { s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f); return; }
-            if (g.editVel.contains(p)) { s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f); return; }
-            if (g.editSlide.contains(p)) { s.slide = !s.slide; return; }
-            if (g.editAccent.contains(p)) { s.accent = !s.accent; return; }
-        }
-        if (g.scroll.contains(p)) {
-            st.base = std::clamp(st.base + dir * (shift ? 12 : 1), 0, 127 - 25);
-            return;
-        }
-        if (g.grid.contains(p)) {
-            int found = 0;
-            if (synthNoteUnder(seq, g, st, p, found)) {
-                auto& s = seq.steps[found];
-                st.edit = found;
-                if (alt) s.slide = !s.slide;
-                else if (shift) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f);
-                else s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f);
-                return;
-            }
-            st.base = std::clamp(st.base + dir * (shift ? 12 : 1), 0, 127 - 25);
-        }
-    }
-
-    template <typename Seq>
-    void synthSeqKey(Seq& seq, Track& tr, sf::Keyboard::Key k)
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SynthSeqState& st = synthSeqState[tr.index];
-        if (k == sf::Keyboard::Tab) {
-            st.page = 1 - st.page;
-            synthPatternLength(seq) = (st.page + 1) * 16;
-            return;
-        }
-        if (st.edit >= 0 && st.edit < synthPatternLength(seq)) {
-            auto& s = seq.steps[st.edit];
-            if (k == sf::Keyboard::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
-            else if (k == sf::Keyboard::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }
-            else if (k == sf::Keyboard::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, 8.0f);
-            else if (k == sf::Keyboard::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, 8.0f);
-        }
-    }
-
-
-    void drawSequencer(sf::RenderTarget& t, Track& tr, sf::Vector2f mouse)
-    {
-        const sf::FloatRect card = layout.seq;
-        // both synths share the Acid32 piano-roll grid and the Fm4 edit model
-        if (tr.type == ENGINE_ACID) { drawSynthSeq(t, *tr.acidSeq, tr, mouse); return; }
-        if (tr.type == ENGINE_FM4) { drawSynthSeq(t, *tr.fm4Seq, tr, mouse); return; }
-        rrect(t, card, 0, sf::Color(14, 16, 21));
-
-        int steps = Sequencer::STEPS;
-
-        label(t, "SEQUENCER", card.left + 12, card.top + 7, 9, Theme::text, false, true, 1.8f);
-
-        char info[80];
-        snprintf(info, sizeof(info), "%s  -  %d steps  -  1/16", engineName(tr.type), steps);
-        label(t, info, card.left + 92, card.top + 8, 8, Theme::muted, false, false, 0.4f);
-
-        if (card.width > 600.0f)
-            labelR(t, "click draw  /  wheel pitch  /  shift+wheel vel  /  shift+click accent  /  right clear",
-                   card.left + card.width - 12, card.top + 8, 7, Theme::faint);
-
-        SeqGeom g = seqGeom(tr);
-        auto pill = [&](sf::FloatRect r, const char* txt, bool active, sf::Color c) {
-            bool hot = r.contains(mouse);
-            rrect(t, r, 6.0f, active ? c : (hot ? sf::Color(37, 41, 51) : Theme::cell), active ? c : Theme::cardLine);
-            label(t, txt, r.left + r.width * 0.5f, r.top + r.height * 0.5f - 4.0f, 8, active ? sf::Color(12, 12, 14) : Theme::text, true, true, 0.6f);
-        };
-
-        if (tr.type != ENGINE_KICK) {
-            int len = tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength;
-            pill(g.len16, "16", len == 16, Theme::accent);
-            pill(g.len32, "32", len == 32, Theme::accent);
-        } else {
-            label(t, "64 STEPS", g.len16.left, g.len16.top + 5, 8, Theme::faint, false, false, 1.4f);
-        }
-        pill(g.clear, "CLEAR", false, sf::Color(230, 70, 80));
-
-        // transpose stepper
-        auto symBtn = [&](sf::FloatRect r, const char* s) {
-            bool hot = r.contains(mouse);
-            rrect(t, r, 6.0f, hot ? sf::Color(37, 41, 51) : Theme::cell, Theme::cardLine);
-            label(t, s, r.left + r.width * 0.5f, r.top + r.height * 0.5f - 4.0f, 10, Theme::text, true, true, 0.2f);
-        };
-        symBtn(g.trMinus, "-");
-        symBtn(g.trPlus, "+");
-        rrect(t, g.trBox, 6.0f, Theme::cell, Theme::cardLine);
-        char tb[24];
-        snprintf(tb, sizeof(tb), "TR %+d", seqTranspose(tr));
-        label(t, tb, g.trBox.left + g.trBox.width * 0.5f, g.trBox.top + 6, 8, Theme::text, true, false, 0.4f);
-
-        // selected-step edit strip (mirrors the standalone sequencers)
-        if (g.editStrip) {
-            auto editBox = [&](sf::FloatRect r, const char* txt, bool active, sf::Color acc) {
-                bool hot = r.contains(mouse);
-                rrect(t, r, 6.0f, active ? acc : (hot ? sf::Color(37, 41, 51) : Theme::cell), Theme::cardLine);
-                label(t, txt, r.left + r.width * 0.5f, r.top + r.height * 0.5f - 4.0f, 7,
-                      active ? sf::Color(12, 12, 14) : Theme::text, true, true, 0.4f);
-            };
-            if (seqSelected >= 0 && seqSelected < g.cols) {
-                bool on = false, accent = false, slide = false;
-                int note = 0;
-                float vel = 0.8f, len = 1.0f;
-                if (tr.type == ENGINE_KICK) {
-                    on = tr.kickSeq->steps[seqSelected].on;
-                    note = 60 + tr.kickSeq->steps[seqSelected].note;
-                } else if (tr.type == ENGINE_ACID) {
-                    auto& s = tr.acidSeq->steps[seqSelected];
-                    on = s.on; note = s.note; vel = s.velocity; len = s.length; accent = s.accent; slide = s.slide;
-                } else {
-                    auto& s = tr.fm4Seq->steps[seqSelected];
-                    on = s.on; note = s.note; vel = s.velocity; len = s.length; accent = s.accent; slide = s.slide;
-                }
-                char b[24];
-                snprintf(b, sizeof(b), "%s", tr.type == ENGINE_KICK ? (noteName(note)) : noteName(note));
-                editBox(g.editNote, b, on, tr.color);
-                snprintf(b, sizeof(b), "L %.2f", len);
-                editBox(g.editLen, b, false, Theme::accent);
-                snprintf(b, sizeof(b), "V %d", (int)std::lround(vel * 100.0f));
-                editBox(g.editVel, b, false, Theme::accent);
-                editBox(g.editSlide, "SLIDE", slide, Theme::accent);
-                editBox(g.editAccent, "ACC", accent, sf::Color(255, 176, 64));
-            } else {
-                editBox(g.editNote, "NOTE", false, Theme::accent);
-                editBox(g.editLen, "LEN", false, Theme::accent);
-                editBox(g.editVel, "VEL", false, Theme::accent);
-                editBox(g.editSlide, "SLIDE", false, Theme::accent);
-                editBox(g.editAccent, "ACC", false, sf::Color(255, 176, 64));
-            }
-        }
-
-        // grid frame
-        rrect(t, { g.left, g.top, g.w, g.h }, 4.0f, sf::Color(16, 18, 24), Theme::cardLine);
-
-        if (tr.type == ENGINE_KICK) {
-            for (int row = 0; row < 4; ++row)
-                for (int col = 0; col < 16; ++col) {
-                    int i = row * 16 + col;
-                    if (i >= Sequencer::STEPS) continue;
-                    sf::FloatRect r { g.left + col * g.colW + 2, g.top + row * g.rowH + 3, g.colW - 4, g.rowH - 6 };
-                    bool on = tr.kickSeq->steps[i].on;
-                    bool hot = r.contains(mouse);
-                    sf::Color fill = on ? tr.color : (hot ? sf::Color(34, 38, 47) : Theme::cell);
-                    rrect(t, r, 5.0f, fill, on ? sf::Color(0, 0, 0, 40) : sf::Color::Transparent);
-                    if (on) {
-                        char nb[8];
-                        if (tr.kickSeq->steps[i].note == 0) snprintf(nb, sizeof(nb), "·");
-                        else snprintf(nb, sizeof(nb), "%+d", tr.kickSeq->steps[i].note);
-                        label(t, nb, r.left + r.width * 0.5f, r.top + r.height * 0.5f - 6, 9, sf::Color(12, 12, 14), true, true);
-                    }
-                    if (row == 0 && col % 4 == 0) {
-                        char sn[16];
-                        snprintf(sn, sizeof(sn), "%d", col + 1);
-                        label(t, sn, r.left + 5, r.top + 4, 6, Theme::faint, false);
-                    }
-                }
-        } else {
-            // piano roll rows
-            for (int y = 0; y <= g.hi - g.lo; ++y) {
-                int note = g.hi - y;
-                bool black = (note % 12 == 1 || note % 12 == 3 || note % 12 == 6 || note % 12 == 8 || note % 12 == 10);
-                sf::Color rowc = black ? sf::Color(18, 20, 27) : sf::Color(21, 24, 31);
-                rrect(t, { g.left, g.top + y * g.rowH, g.w, g.rowH }, 0, rowc);
-                if (note % 12 == 0) {
-                    rrect(t, { g.left, g.top + y * g.rowH, g.w, 1 }, 0, sf::Color(255, 255, 255, 28));
-                    label(t, noteName(note), g.left - 17, g.top + y * g.rowH + g.rowH * 0.5f - 4, 7, Theme::muted, true);
-                }
-            }
-
-            // bar / step lines
-            for (int c = 0; c <= g.cols; ++c) {
-                float x = g.left + c * g.colW;
-                bool bar = (c % 4) == 0;
-                rrect(t, { x, g.top, 1, g.h }, 0, bar ? sf::Color(255, 255, 255, 26) : sf::Color(255, 255, 255, 10));
-            }
-            // notes
-            for (int c = 0; c < g.cols; ++c) {
-                bool on, accent, slide;
-                int note;
-                float vel;
-                if (tr.type == ENGINE_ACID) {
-                    auto& s = tr.acidSeq->steps[c];
-                    on = s.on; note = s.note; accent = s.accent; slide = s.slide; vel = s.velocity;
-                } else {
-                    auto& s = tr.fm4Seq->steps[c];
-                    on = s.on; note = s.note; accent = s.accent; slide = s.slide; vel = s.velocity;
-                }
-                if (!on) continue;
-
-                int y = g.hi - std::clamp(note, g.lo, g.hi);
-                float bh = std::max(5.0f, (g.rowH - 2) * (0.45f + 0.5f * std::clamp(vel, 0.0f, 1.0f)));
-                float len = 0.85f;
-                if (tr.type == ENGINE_ACID) len = tr.acidSeq->steps[c].length;
-                else len = tr.fm4Seq->steps[c].length;
-                float nw = std::max(5.0f, std::min(g.colW * len - 2.0f, (g.cols - c) * g.colW - 3.0f));
-                sf::FloatRect r { g.left + c * g.colW + 2, g.top + y * g.rowH + (g.rowH - bh) - 1, nw, bh };
-                sf::Color ccol = accent ? sf::Color(255, 176, 64) : (slide ? sf::Color(56, 212, 255) : tr.color);
-                bool hot = r.contains(mouse);
-                rrect(t, r, 3.0f, ccol, hot ? Theme::text : (accent ? sf::Color(255, 220, 150, 90) : sf::Color(0, 0, 0, 50)));
-                if (slide) {
-                    sf::ConvexShape tri(3);
-                    tri.setPoint(0, { r.left + r.width, r.top + r.height * 0.5f });
-                    tri.setPoint(1, { r.left + r.width - 6, r.top + 1 });
-                    tri.setPoint(2, { r.left + r.width - 6, r.top + r.height - 1 });
-                    tri.setFillColor(sf::Color(56, 212, 255));
-                    t.draw(tri);
-                }
-                if (accent)
-                    rrect(t, { r.left + r.width - 5, r.top + 2, 3, 3 }, 1.5f, sf::Color(90, 40, 10));
-            }
-
-            // step numbers
-            for (int c = 0; c < g.cols; c += 4) {
-                char sn[16];
-                snprintf(sn, sizeof(sn), "%d", c + 1);
-                label(t, sn, g.left + c * g.colW + 2, g.top + g.h + 1, 6, Theme::faint, false);
-            }
-        }
-    }
-
-    int seqStepAt(Track& tr, SeqGeom& g, sf::Vector2f p)
-    {
-        if (p.x < g.left || p.x >= g.left + g.w || p.y < g.top || p.y >= g.top + g.h) return -1;
-        int c = (int)((p.x - g.left) / g.colW);
-        if (c < 0 || c >= g.cols) return -1;
-        if (tr.type == ENGINE_KICK) {
-            int row = (int)((p.y - g.top) / g.rowH);
-            if (row < 0 || row > 3) return -1;
-            return row * 16 + c;
-        }
-        return c;
-    }
-
-    void seqPressed(sf::Vector2f p, sf::Mouse::Button button, bool shift)
-    {
-        Track& tr = *tracks[selectedTrack.load()];
-        if (tr.type == ENGINE_ACID) { synthSeqPressed(*tr.acidSeq, tr, p, button, shift); return; }
-        if (tr.type == ENGINE_FM4) { synthSeqPressed(*tr.fm4Seq, tr, p, button, shift); return; }
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SeqGeom g = seqGeom(tr);
-
-        // toolbar
-        if (tr.type != ENGINE_KICK) {
-            if (g.len16.contains(p)) {
-                if (tr.type == ENGINE_ACID) tr.acidSeq->patternLength = 16;
-                else tr.fm4Seq->patternLength = 16;
-                return;
-            }
-            if (g.len32.contains(p)) {
-                if (tr.type == ENGINE_ACID) tr.acidSeq->patternLength = 32;
-                else tr.fm4Seq->patternLength = 32;
-                return;
-            }
-        }
-        if (g.clear.contains(p)) {
-            if (tr.type == ENGINE_KICK) tr.kickSeq->clear();
-            else if (tr.type == ENGINE_ACID) tr.acidSeq->clear();
-            else tr.fm4Seq->clear();
-            return;
-        }
-        if (g.trMinus.contains(p) || g.trPlus.contains(p) || g.trBox.contains(p)) {
-            int& tp = seqTranspose(tr);
-            int d = g.trMinus.contains(p) ? -1 : 1;
-            if (g.trBox.contains(p)) d = 0;
-            if (d != 0) tp = std::clamp(tp + d * (shift ? 12 : 1), -seqTransposeMax(tr), seqTransposeMax(tr));
-            return;
-        }
-
-        if (g.editStrip && seqSelected >= 0 && seqSelected < g.cols) {
-            float d = shift ? -1.0f : 1.0f;
-            if (tr.type != ENGINE_KICK) {
-                bool acid = tr.type == ENGINE_ACID;
-                auto setNote = [&](int v) {
-                    if (acid) tr.acidSeq->steps[seqSelected].note = (uint8_t)std::clamp(v, 0, 127);
-                    else tr.fm4Seq->steps[seqSelected].note = (uint8_t)std::clamp(v, 0, 127);
-                };
-                auto setLen = [&](float v) {
-                    if (acid) tr.acidSeq->steps[seqSelected].length = std::clamp(v, 0.1f, 8.0f);
-                    else tr.fm4Seq->steps[seqSelected].length = std::clamp(v, 0.1f, 8.0f);
-                };
-                auto setVel = [&](float v) {
-                    if (acid) tr.acidSeq->steps[seqSelected].velocity = std::clamp(v, 0.0f, 1.0f);
-                    else tr.fm4Seq->steps[seqSelected].velocity = std::clamp(v, 0.0f, 1.0f);
-                };
-                if (g.editNote.contains(p)) { setNote((int)(acid ? tr.acidSeq->steps[seqSelected].note : tr.fm4Seq->steps[seqSelected].note) + (int)d); return; }
-                if (g.editLen.contains(p)) { setLen((acid ? tr.acidSeq->steps[seqSelected].length : tr.fm4Seq->steps[seqSelected].length) + d * 0.25f); return; }
-                if (g.editVel.contains(p)) { setVel((acid ? tr.acidSeq->steps[seqSelected].velocity : tr.fm4Seq->steps[seqSelected].velocity) + d * 0.1f); return; }
-                if (g.editSlide.contains(p)) {
-                    if (acid) tr.acidSeq->steps[seqSelected].slide = !tr.acidSeq->steps[seqSelected].slide;
-                    else tr.fm4Seq->steps[seqSelected].slide = !tr.fm4Seq->steps[seqSelected].slide;
-                    return;
-                }
-                if (g.editAccent.contains(p)) {
-                    if (acid) tr.acidSeq->steps[seqSelected].accent = !tr.acidSeq->steps[seqSelected].accent;
-                    else tr.fm4Seq->steps[seqSelected].accent = !tr.fm4Seq->steps[seqSelected].accent;
-                    return;
-                }
-            } else if (g.editNote.contains(p)) {
-                auto& s = tr.kickSeq->steps[seqSelected];
-                s.note = (int8_t)std::clamp((int)s.note + (int)d, -24, 24);
-                return;
-            }
-        }
-
-        int c = seqStepAt(tr, g, p);
-        if (c < 0) return;
-        seqSelected = c;
-
-        if (tr.type == ENGINE_KICK) {
-            auto& s = tr.kickSeq->steps[c];
-            if (button == sf::Mouse::Right) { s.on = false; s.note = 0; seqPainting = false; }
-            else { s.on = !s.on; seqPaintOn = s.on; seqPainting = true; }
-            return;
-        }
-
-        int note = std::clamp(g.hi - (int)((p.y - g.top) / g.rowH), 0, 127);
-        if (tr.type == ENGINE_ACID) {
-            auto& s = tr.acidSeq->steps[c];
-            if (button == sf::Mouse::Right) { s.on = false; seqPainting = false; return; }
-            if (s.on && (int)s.note == note) {
-                if (shift) { s.accent = !s.accent; seqPainting = false; }
-                else { s.on = false; seqPaintOn = false; seqPainting = true; }
-            } else {
-                s.on = true;
-                s.note = (uint8_t)note;
-                s.velocity = 0.85f;
-                s.length = 0.85f;
-                s.accent = shift;
-                s.slide = false;
-                seqPaintOn = true;
-                seqPainting = true;
-            }
-        } else {
-            auto& s = tr.fm4Seq->steps[c];
-            if (button == sf::Mouse::Right) { s.on = false; seqPainting = false; return; }
-            if (s.on && (int)s.note == note) {
-                if (shift) { s.accent = !s.accent; seqPainting = false; }
-                else { s.on = false; seqPaintOn = false; seqPainting = true; }
-            } else {
-                s.on = true;
-                s.note = (uint8_t)note;
-                s.velocity = 0.85f;
-                s.length = 0.85f;
-                s.accent = shift;
-                s.slide = false;
-                seqPaintOn = true;
-                seqPainting = true;
-            }
-        }
-    }
-
-    void seqPaint(sf::Vector2f p)
-    {
-        std::lock_guard<std::mutex> lock(audioMutex);
-        Track& tr = *tracks[selectedTrack.load()];
-        SeqGeom g = seqGeom(tr);
-        int c = seqStepAt(tr, g, p);
-        if (c < 0) return;
-        if (tr.type == ENGINE_KICK) {
-            tr.kickSeq->steps[c].on = seqPaintOn;
-            return;
-        }
-        int note = std::clamp(g.hi - (int)((p.y - g.top) / g.rowH), 0, 127);
-        auto paint = [&](auto& s) {
-            if (seqPaintOn) {
-                s.on = true;
-                s.note = (uint8_t)note;
-                if (s.velocity < 0.1f) s.velocity = 0.85f;
-            } else {
-                s.on = false;
-            }
-        };
-        if (tr.type == ENGINE_ACID) paint(tr.acidSeq->steps[c]);
-        else paint(tr.fm4Seq->steps[c]);
-    }
-
-    void seqWheel(sf::Vector2f p, float delta, bool shift)
-    {
-        Track& tr = *tracks[selectedTrack.load()];
-        bool alt = sf::Keyboard::isKeyPressed(sf::Keyboard::LAlt) || sf::Keyboard::isKeyPressed(sf::Keyboard::RAlt);
-        if (tr.type == ENGINE_ACID) { synthSeqWheel(*tr.acidSeq, tr, p, delta, shift, alt); return; }
-        if (tr.type == ENGINE_FM4) { synthSeqWheel(*tr.fm4Seq, tr, p, delta, shift, alt); return; }
-        std::lock_guard<std::mutex> lock(audioMutex);
-        SeqGeom g = seqGeom(tr);
-        if (g.trMinus.contains(p) || g.trBox.contains(p) || g.trPlus.contains(p)) {
-            int& tp = seqTranspose(tr);
-            tp = std::clamp(tp + (delta > 0 ? 1 : -1) * (shift ? 12 : 1), -seqTransposeMax(tr), seqTransposeMax(tr));
-            return;
-        }
-        int c = seqStepAt(tr, g, p);
-        if (c < 0) return;
-        float dir = delta > 0 ? 1.0f : -1.0f;
-
-        if (tr.type == ENGINE_KICK) {
-            int d = (int)dir * (shift ? 12 : 1);
-            tr.kickSeq->steps[c].note = (int8_t)std::clamp((int)tr.kickSeq->steps[c].note + d, -24, 24);
-            return;
-        }
-        if (tr.type == ENGINE_ACID) {
-            auto& s = tr.acidSeq->steps[c];
-            if (shift) s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.0f, 1.0f);
-            else s.note = (uint8_t)std::clamp((int)s.note + (int)dir, 0, 127);
-        } else {
-            auto& s = tr.fm4Seq->steps[c];
-            if (shift) s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.0f, 1.0f);
-            else s.note = (uint8_t)std::clamp((int)s.note + (int)dir, 0, 127);
-        }
+        modalDirty = false;
     }
 };
 
-// ---------------------------------------------------------------- persistence
+bool StudioUi::sampleSystem()
+{
+    auto now = std::chrono::steady_clock::now();
+    if (now - sysSampleAt < std::chrono::milliseconds(500)) return false;
+    double dtSec = std::chrono::duration<double>(now - sysSampleAt).count();
+    if (dtSec <= 0.0) dtSec = 0.5;
+    sysSampleAt = now;
 
-StudioUi ui;
+    std::vector<unsigned long long> active, total;
+    FILE* stat = std::fopen("/proc/stat", "r");
+    if (stat) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), stat)) {
+            if (std::strncmp(line, "cpu", 3) != 0) break;
+            if (line[3] == ' ') continue;
+            unsigned long long user = 0, nice = 0, sys = 0, idle = 0;
+            unsigned long long iowait = 0, irq = 0, softirq = 0, steal = 0;
+            int n = std::sscanf(line, "cpu%*d %llu %llu %llu %llu %llu %llu %llu %llu",
+                &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+            if (n < 4) continue;
+            unsigned long long a = user + nice + sys + irq + softirq + steal;
+            active.push_back(a);
+            total.push_back(a + idle + iowait);
+        }
+        std::fclose(stat);
+    }
+    if (!total.empty()) {
+        std::vector<float> pct(total.size(), 0.0f);
+        if (prevCoreTotal.size() == total.size()) {
+            for (size_t i = 0; i < total.size(); ++i) {
+                unsigned long long dt = total[i] - prevCoreTotal[i];
+                if (dt == 0) continue;
+                pct[i] = (float)std::clamp(100.0 * (double)(active[i] - prevCoreActive[i]) / (double)dt, 0.0, 100.0);
+            }
+        }
+        prevCoreActive = active;
+        prevCoreTotal = total;
+        coreCpuPct = pct;
+        float sum = 0.0f;
+        for (float p : pct) sum += p;
+        sysCpuAvg = pct.empty() ? 0.0f : sum / (float)pct.size();
+    }
+
+    FILE* statm = std::fopen("/proc/self/statm", "r");
+    if (statm) {
+        unsigned long size = 0, rss = 0;
+        if (std::fscanf(statm, "%lu %lu", &size, &rss) == 2) {
+            long ps = sysconf(_SC_PAGESIZE);
+            procRamMb = (float)((double)rss * (double)ps / (1024.0 * 1024.0));
+        }
+        std::fclose(statm);
+    }
+
+    long clk = sysconf(_SC_CLK_TCK);
+    if (clk <= 0) clk = 100;
+    std::map<int, unsigned long long> ticksNow;
+    std::vector<ThreadInfo> sampled;
+    if (DIR* td = opendir("/proc/self/task")) {
+        while (dirent* de = readdir(td)) {
+            if (!std::isdigit((unsigned char)de->d_name[0])) continue;
+            int tid = std::atoi(de->d_name);
+            char path[64];
+            std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+            FILE* f = std::fopen(path, "r");
+            if (!f) continue;
+            char line[512];
+            bool ok = std::fgets(line, sizeof(line), f) != nullptr;
+            std::fclose(f);
+            if (!ok) continue;
+            char* lp = std::strchr(line, '(');
+            char* rp = std::strrchr(line, ')');
+            if (!lp || !rp || rp <= lp) continue;
+            std::string name(lp + 1, rp);
+            std::istringstream iss(std::string(rp + 2));
+            std::vector<std::string> tok;
+            std::string s;
+            while (iss >> s) tok.push_back(s);
+            if (tok.size() < 37) continue;
+            unsigned long long ticks = std::strtoull(tok[11].c_str(), nullptr, 10) +
+                                       std::strtoull(tok[12].c_str(), nullptr, 10);
+            ticksNow[tid] = ticks;
+            ThreadInfo ti;
+            ti.tid = tid;
+            ti.name = name;
+            ti.core = std::atoi(tok[36].c_str());
+            auto prev = prevThreadTicks.find(tid);
+            if (prev != prevThreadTicks.end())
+                ti.cpu = (float)std::clamp(100.0 * (double)(ticks - prev->second) / ((double)clk * dtSec), 0.0, 100.0);
+            sampled.push_back(std::move(ti));
+        }
+        closedir(td);
+    }
+    if (!sampled.empty()) {
+        prevThreadTicks = std::move(ticksNow);
+        std::sort(sampled.begin(), sampled.end(), [](const ThreadInfo& a, const ThreadInfo& b) { return a.cpu > b.cpu; });
+        threads = std::move(sampled);
+    }
+    return true;
+}
+
+
+// ---------------------------------------------------------------- persistence
 
 // window geometry, remembered across runs
 static int winX = -1, winY = -1, winW = 0, winH = 0;
@@ -3212,14 +3292,15 @@ static void loadProject(const std::string& file)
     }
 }
 
-// ---------------------------------------------------------------- main
+// ================================================================ main
+static StudioUi ui;
 
 int main()
 {
     prctl(PR_SET_NAME, (unsigned long)"zic-ui", 0, 0, 0);
-    const sf::Color palette[TRACK_COUNT] = {
-        { 56, 212, 255 }, { 255, 176, 64 }, { 172, 128, 255 }, { 75, 210, 130 },
-        { 255, 86, 98 }, { 255, 200, 60 }, { 120, 180, 255 }, { 240, 130, 220 }
+    const Color palette[TRACK_COUNT] = {
+        { 56, 212, 255, 255 }, { 255, 176, 64, 255 }, { 172, 128, 255, 255 }, { 75, 210, 130, 255 },
+        { 255, 86, 98, 255 }, { 255, 200, 60, 255 }, { 120, 180, 255, 255 }, { 240, 130, 220, 255 }
     };
     for (int i = 0; i < TRACK_COUNT; ++i) {
         tracks.push_back(std::make_unique<Track>(i, palette[i]));
@@ -3268,34 +3349,55 @@ int main()
         winWidth = std::min((unsigned)desktop.width, 1920u);
         winHeight = std::min((unsigned)desktop.height - 60u, 1200u);
     }
+    winWidth = std::min(winWidth, (unsigned)ZIC_SCREEN_BUFFER_W);
+    winHeight = std::min(winHeight, (unsigned)ZIC_SCREEN_BUFFER_H);
+
+    // The whole UI is drawn into this CPU framebuffer. One texture upload per
+    // frame replaces the thousands of OpenGL calls the old panels made.
+    Styles appStyles = {
+        .screen = { (int)winWidth, (int)winHeight },
+        .margin = 0,
+        .font = { "PoppinsLight", "PoppinsLight", "PoppinsLight" },
+        .colors = { { 10, 12, 16, 255 }, { 255, 255, 255, 255 }, { 234, 236, 242, 255 },
+            { 56, 212, 255, 255 }, { 18, 21, 27, 255 }, { 34, 38, 48, 255 }, { 27, 30, 38, 255 } }
+    };
+    auto drawer = std::make_unique<Draw>(appStyles);
+    Draw& d = *drawer;
+    d.setScreenSize({ (int)winWidth, (int)winHeight });
+
     sf::ContextSettings ctx;
     ctx.antialiasingLevel = 0;
     unsigned long style = screenshot ? sf::Style::None : sf::Style::Default;
     sf::RenderWindow window(sf::VideoMode(winWidth, winHeight), "zicStudio", style, ctx);
-    window.setFramerateLimit(30);
     window.setKeyRepeatEnabled(false);
     if (!screenshot && winX != -1 && winY != -1)
         window.setPosition({ winX, winY });
     else
         window.setPosition({ 60, 40 });
 
-    for (auto& t : tracks) t->createUis();
-    if (std::getenv("ZIC_MONITOR")) ui.openMonitor();
-
-    auto fitView = [&](unsigned w, unsigned h) {
-        // 1:1 pixels: the shell is laid out in real window pixels so text stays
-        // crisp at any size instead of being resampled by the view.
-        ui.relayout((float)w, (float)h);
+    // The texture is only used to put the CPU framebuffer on screen. Rows of
+    // the draw buffer are SCREEN_BUFFER_COLS wide, so copy the visible part
+    // into a tight staging buffer and upload it in one call.
+    sf::Texture tex;
+    sf::Sprite sprite;
+    std::vector<sf::Uint8> stage;
+    auto resizeTarget = [&](unsigned w, unsigned h) {
+        w = std::min(w, (unsigned)ZIC_SCREEN_BUFFER_W);
+        h = std::min(h, (unsigned)ZIC_SCREEN_BUFFER_H);
+        d.setScreenSize({ (int)w, (int)h });
+        ui.relayout((int)w, (int)h);
+        tex.create(w, h);
+        sprite.setTexture(tex);
+        sprite.setPosition({ 0, 0 });
+        stage.resize((size_t)w * h * 4);
         sf::View view(sf::FloatRect(0, 0, (float)w, (float)h));
-        view.setViewport({ 0, 0, 1, 1 });
-        ui.baseView = view;
-        ui.baseViewport = { 0, 0, 1, 1 };
         window.setView(view);
     };
-    ui.layout.seqRight = false;
-    ui.layout.split = seqSplit;
-    fitView(window.getSize().x, window.getSize().y);
-    auto logical = [&](int x, int y) { return window.mapPixelToCoords({ x, y }); };
+    resizeTarget(winWidth, winHeight);
+
+    if (std::getenv("ZIC_MONITOR")) ui.openMonitor();
+    if (const char* em = std::getenv("ZIC_ENGINE_MENU")) ui.openEngineMenu(std::clamp(atoi(em), 0, TRACK_COUNT - 1));
+
 
     if (demo) {
         for (int i = 0; i < TRACK_COUNT; ++i) tracks[i]->type = i % ENGINE_COUNT;
@@ -3303,6 +3405,7 @@ int main()
         transportPlaying = true;
     }
     if (std::getenv("ZIC_PLAY")) transportPlaying = true;
+    if (std::getenv("ZIC_MASTER")) { masterView = true; ui.invalidateAll(); }
 
     int frame = 0;
     bool shotDone = false;
@@ -3310,9 +3413,15 @@ int main()
     auto lastAutosave = lastDraw;
     auto fpsWall = lastDraw;
     int fpsFrames = 0;
+
+    auto upload = [&](unsigned w, unsigned h) {
+        for (unsigned y = 0; y < h; ++y)
+            std::memcpy(&stage[(size_t)y * w * 4], &d.screenBuffer[y][0], (size_t)w * 4);
+        tex.update(stage.data());
+    };
+
     while (window.isOpen()) {
-        // full rate while the transport runs, relaxed when idle
-        window.setFramerateLimit(transportPlaying.load() ? 20 : 6);
+        window.setFramerateLimit(transportPlaying.load() ? 30 : 10);
         sf::Event e;
         while (window.pollEvent(e)) {
             bool shift = sf::Keyboard::isKeyPressed(sf::Keyboard::LShift) || sf::Keyboard::isKeyPressed(sf::Keyboard::RShift);
@@ -3321,19 +3430,19 @@ int main()
                 if (!screenshot || shotDone) window.close();
                 break;
             case sf::Event::Resized:
-                fitView(e.size.width, e.size.height);
+                resizeTarget(e.size.width, e.size.height);
                 break;
             case sf::Event::MouseButtonPressed:
-                if (!screenshot) ui.mousePressed(logical(e.mouseButton.x, e.mouseButton.y), e.mouseButton.button, shift);
+                if (!screenshot) ui.mousePressed({ e.mouseButton.x, e.mouseButton.y }, e.mouseButton.button, shift);
                 break;
             case sf::Event::MouseButtonReleased:
                 if (!screenshot) ui.mouseReleased();
                 break;
             case sf::Event::MouseMoved:
-                if (!screenshot) ui.mouseMoved(logical(e.mouseMove.x, e.mouseMove.y), shift);
+                if (!screenshot) ui.mouseMoved({ e.mouseMove.x, e.mouseMove.y }, shift);
                 break;
             case sf::Event::MouseWheelScrolled:
-                if (!screenshot) ui.wheel(logical(e.mouseWheelScroll.x, e.mouseWheelScroll.y), e.mouseWheelScroll.delta, shift);
+                if (!screenshot) ui.wheel({ e.mouseWheelScroll.x, e.mouseWheelScroll.y }, e.mouseWheelScroll.delta, shift);
                 break;
             case sf::Event::KeyPressed:
                 if (e.key.code == sf::Keyboard::Escape) {
@@ -3384,23 +3493,32 @@ int main()
             lastCpu = cpu;
         }
 
-        ui.sampleSystem();
+        ui.tick();
+
+        // Some window managers resize without delivering a Resized event (and
+        // HiDPI moves change the pixel size), so re-sync every frame. This is
+        // what makes the whole UI reflow while the window is being dragged.
+        {
+            auto ws = window.getSize();
+            int tw = std::min((int)ws.x, (int)ZIC_SCREEN_BUFFER_W);
+            int th = std::min((int)ws.y, (int)ZIC_SCREEN_BUFFER_H);
+            if (tw >= 64 && th >= 64 && (tw != d.screenSize.w || th != d.screenSize.h))
+                resizeTarget(ws.x, ws.y);
+        }
 
         auto mp = sf::Mouse::getPosition(window);
-        sf::Vector2f uiMouse = screenshot ? sf::Vector2f(-10000.0f, -10000.0f) : logical(mp.x, mp.y);
+        Point uiMouse = screenshot ? Point { -10000, -10000 } : Point { mp.x, mp.y };
+        bool mouseInside = mp.x >= 0 && mp.y >= 0 && mp.x < d.screenSize.w && mp.y < d.screenSize.h;
 
-        // Skip the whole frame when nothing is animating and no input changed.
-        // A periodic redraw keeps the CPU/fps text and window contents fresh.
-        bool animate = transportPlaying.load() || masterMeter.load() > 0.02f;
-        if (!animate) {
-            for (auto& t : tracks) {
-                if (t->meter.load() > 0.02f || t->tapeFading.load()) { animate = true; break; }
-            }
-        }
         auto drawNow = std::chrono::steady_clock::now();
         bool forced = screenshot || std::chrono::duration<double>(drawNow - lastDraw).count() >= 1.0;
-        if (screenshot || animate || ui.wantsRedraw() || forced) {
-            ui.draw(window, uiMouse);
+        if (screenshot || forced || ui.needsFrame()) {
+            ui.draw(d, uiMouse, mouseInside);
+            unsigned w = (unsigned)d.screenSize.w;
+            unsigned h = (unsigned)d.screenSize.h;
+            upload(w, h);
+            window.clear(sf::Color::Black);
+            window.draw(sprite);
             window.display();
             lastDraw = drawNow;
             ++fpsFrames;
@@ -3411,16 +3529,17 @@ int main()
                 fpsWall = drawNow;
             }
         } else {
-            // No display() call means setFramerateLimit() would not throttle us.
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
 
         if (screenshot) {
-            if (++frame == (demo ? 120 : 5)) {
-                sf::Texture tex;
-                tex.create(window.getSize().x, window.getSize().y);
-                tex.update(window);
-                if (!tex.copyToImage().saveToFile(shot)) std::cerr << "could not save " << shot << "\n";
+            if (++frame == (demo ? 120 : 6)) {
+                sf::Image img;
+                unsigned w = (unsigned)d.screenSize.w;
+                unsigned h = (unsigned)d.screenSize.h;
+                upload(w, h);
+                img.create(w, h, stage.data());
+                if (!img.saveToFile(shot)) std::cerr << "could not save " << shot << "\n";
                 shotDone = true;
                 window.close();
             }

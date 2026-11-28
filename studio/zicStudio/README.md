@@ -7,14 +7,32 @@ One desktop window that hosts eight tracks of the zicBox instrument family:
   and mixer strip
 - one shared transport (play/stop, BPM) drives every sequencer in lockstep
 - a fixed left sidebar with a master strip, the track list (volume, mute/solo,
-  engine cog, engine menu) and the transport
+  engine) and the transport
 - one master FX bus (delay + reverb) fed by the per-track sends
-- one project file remembers all of it, including the window position and the
-  sequencer placement / split
+- one project file remembers all of it, including the window position
 
-The instrument panels are the real `EmuUi` front panels from the standalone
-studios, reused through namespaced wrappers in `emu/ui/` so all three engines
-can coexist in one process without colliding `Theme` classes.
+## Rendering
+
+The UI keeps the original zicStudio look, but is a software renderer built on
+the repo `draw` library:
+
+- everything is drawn into a CPU framebuffer (`draw/draw.h`), then uploaded as a
+  single SFML texture and blitted once per frame — no OpenGL draw calls, no
+  thousands of sprites, no text meshes
+- static regions (sidebar, cards, sequencer) are redrawn only when dirty; moving
+  overlays (meters, playhead, tape) restore a cached copy before drawing
+- the live engine visual and spectrum update at half rate, the playhead and
+  meters at the full rate
+- frames are skipped entirely when nothing is animating: the app idles at ~2 fps
+  and runs at 30 fps only while the transport plays
+
+The framebuffer is `ZIC_SCREEN_BUFFER_W` x `ZIC_SCREEN_BUFFER_H` (default
+8192 x 4096, 128 MB) so ultrawide and 4K windows fit. On a small machine build
+with a smaller buffer:
+
+```sh
+make -C studio/zicStudio build_zic SCREEN_BUFFER_W=2048 SCREEN_BUFFER_H=2048
+```
 
 ## Build and run
 
@@ -32,19 +50,22 @@ ZIC_SILENT=1 ./studio/zicStudio/emu/build/x86/zic
 
 ## Layout
 
-The window is drawn 1:1 in real pixels (no resampling), so text stays crisp at
-any size. The instrument panel is pinned to the bottom of its area, so the
-knobs sit directly above the sequencer. The height left over above the panel
-becomes a frameless **output tape**: a rolling 30 second envelope of the
-selected track output (it fills while the transport runs and freezes on stop).
+The window is drawn 1:1 in real pixels and reflows with the window size (the
+window size is re-checked every frame, so dragging the border continuously
+re-lays out the UI):
 
-The only remembered layout choice is the splitter position:
+- a fixed **sidebar** on the left: system/CPU card with per-core load, clock,
+  tape/FX row, master bus, the eight track strips and the transport
+- a live **engine visual** on top: the 600 ms kick hit scope, the Acid tape and
+  waveform, or the FM algorithm diagram, plus a live spectrum
+- four **cards** in the middle, each with eight knobs (2 rows x 4), grouped into
+  sub-sections with coloured pills and a preview curve in the header. In a wide
+  window they sit side by side; in a narrow one they fold into a 2 x 2 grid.
+- the **sequencer** is pinned to the bottom.
 
-- the thin **splitter bar** between panel and sequencer resizes the share each
-  one gets. Drag it with the mouse; the position is saved in the project.
-  Growing the panel also grows the tape above it.
-
-`Narrow` windows (aspect < 1.4) always stack the sequencer below the panel.
+The visual band also carries the rolling 30 second **output tape**: an envelope
+of the selected track output that fills while the transport runs and freezes on
+stop.
 
 ## Controls
 
@@ -53,37 +74,57 @@ The only remembered layout choice is the splitter position:
 - click a track row — select it
 - drag the volume bar (or scroll over the row) — track volume
 - `M` / `S` — mute / solo (when any track is soloed, non-soloed tracks are silent)
-- click the **cog** next to a track's engine — engine menu (Kick / Acid / Fm4)
+- click the **cog** next to a track's engine to pick Kick / Acid / Fm4
+- the engine name is shown under the track number
 - `PLAY` / `STOP` and the BPM stepper are pinned to the bottom
-- the **master strip** above track 1 shows master volume and output level; click it to open the dedicated master view (volume, meter, delay + reverb), or scroll over it to set master volume
-- the CPU meter shows the process usage of the whole app, a compact
-  per-core system load strip, and the process RAM (RSS); click it to open the
-  per-thread system monitor (click outside or press `X` / `Esc` to close)
+  (shift = ±10 BPM)
+- the **master strip** shows master volume and output level; click it to open the
+  dedicated master view, or scroll over it to set master volume
+- the CPU card shows process usage, fps, system load, RAM, per-core bars and the
+  clock; click the card to open the detailed CPU monitor (per-core grid +
+  per-thread list; click outside or press `Esc` to close)
 
 **Sequencer**
 
+- Kick is a 4×16 pad grid; Acid and Fm4 are piano rolls
 - click a step — toggle it (piano rolls add the note at the clicked row)
-- drag across the grid — paint notes with the initial state
+- drag across the grid — paint notes
 - right click — clear the step
-- wheel — pitch (semitones); shift+wheel — velocity (piano rolls)
+- wheel over a Kick pad — note offset; over a piano roll — velocity, or scroll
+  the visible octave when not over a note
 - shift+click an existing piano-roll note — toggle accent
-- select a step and use the `NOTE` / `L` / `V` / `SLIDE` / `ACC` strip for
-  exact values (shown when the sequencer is wide enough)
+- the five strips above the grid edit the selected step: each click steps NOTE /
+  LEN / VEL up (shift = down), SLIDE / ACC toggle; the wheel does the same
 - `-` / `+` under `TR` — transpose (shift = ±12, wheel over the box works too)
 - `16` / `32` — pattern length for Acid and Fm4
 - `CLEAR` — clear the whole pattern
 
 **Instrument panel**
 
-- the panel's own knobs, presets and keyboard shortcuts work exactly as in the
-  standalone studio
-- the panel only receives input for the selected track
+- four cards of eight knobs (2 rows x 4), matching the engine's parameter order
+- sub-sections are labelled with the engine's group names (AMP, PITCH DROP,
+  FILTER, ...) and coloured with the card accent
+- each card header has a small preview curve driven by the current parameters
+- drag vertically to change a value, wheel for fine steps
+- right click — reset the knob to its default
+- the label and value are shown under each knob
+- click the live visual to audition a kick note
+
+**Keyboard**
+
+- `Space` / `P` / `Enter` — play / stop
+- `1` … `8` — select track
+- `M` — toggle the master view
+- `Esc` — close the monitor, otherwise quit
+
+With a piano-roll track selected, `Tab` switches the 16/32 page, `Up` / `Down`
+transpose the selected step and `Left` / `Right` change its length.
 
 ## Project file
 
 `$XDG_CONFIG_HOME/zicStudio/state.txt` (or `~/.config/zicStudio/state.txt`).
 Saved every second while running and on exit. It stores BPM, master volume,
-master FX values, window geometry, split, per-track
+master FX values, window geometry, per-track
 engine / volume / pan / mute / solo / sends, every panel parameter and every
 sequencer step (note, velocity, accent, slide, length, pattern length and
 transpose).
@@ -107,4 +148,6 @@ Other environment variables:
 - `ZIC_DEMO=1` — start playing with the factory patterns (used with screenshots)
 - `ZIC_TRACK=N` — pre-select track N
 - `ZIC_NARROW=1` — force the stacked narrow layout
+- `ZIC_MASTER=1` — open the master view (used for screenshots)
+- `ZIC_ENGINE_MENU=N` — open the engine picker for track N (used for screenshots)
 - `ZIC_MONITOR=1` — open the system monitor modal (used for screenshots)
