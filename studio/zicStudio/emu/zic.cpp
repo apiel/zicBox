@@ -793,7 +793,7 @@ static Layout makeLayout(int w, int h)
     Box c = l.content;
     int pad = 8;
     int visualH = std::clamp((int)(c.h * 0.18f), 120, 200);
-    int seqH = std::clamp((int)(c.h * 0.50f), 300, 560);
+    int seqH = std::clamp((int)(c.h * 0.48f), 300, 530);
     int cardsH = c.h - visualH - seqH;
     if (cardsH < 220) { // too short: give the cards room, shrink the visual
         int need = 220 - cardsH;
@@ -1368,12 +1368,40 @@ private:
         return std::clamp((int)(r.h * 0.13f), 40, 58);
     }
 
+    // Kick page 1 is presented as two stacked cards: BODY above, FILTER below.
+    // Each card gets its own header and a single row of four knobs.
+    struct SplitPage {
+        Box body, filter;
+        int bodyHead, filterHead;
+    };
+
+    SplitPage kickSplitCards(Box slot) const
+    {
+        int gap = 12;
+        int bodyH = (slot.h - gap) / 2;
+        Box body { slot.x, slot.y, slot.w, bodyH };
+        Box filter { slot.x, slot.y + bodyH + gap, slot.w, slot.h - bodyH - gap };
+        int bodyHead = std::clamp((int)(body.h * 0.22f), 30, 42);
+        int filterHead = std::clamp((int)(filter.h * 0.24f), 34, 44);
+        return { body, filter, bodyHead, filterHead };
+    }
+
     Box potCell(int pot) const
     {
-        const EngineDef& e = engineDef(tracks[selectedTrack.load()]->type);
+        const Track& tr = *tracks[selectedTrack.load()];
+        const EngineDef& e = engineDef(tr.type);
         int p = pageOfPot(e, pot);
         int s = slotOfPot(e, pot);
         Box r = zoneCard(p);
+        if (tr.type == ENGINE_KICK && p == 1) {
+            SplitPage ks = kickSplitCards(r);
+            if (pot < 12) {
+                int cw = ks.body.w / 4;
+                return { ks.body.x + (pot - 8) * cw, ks.body.y + ks.bodyHead, cw, ks.body.h - ks.bodyHead };
+            }
+            int cw = ks.filter.w / 4;
+            return { ks.filter.x + (pot - 12) * cw, ks.filter.y + ks.filterHead, cw, ks.filter.h - ks.filterHead };
+        }
         int head = cardHeaderH(p);
         int cw = r.w / 4;
         int rh = (r.h - head) / 2;
@@ -1429,20 +1457,44 @@ private:
             cardRect[p] = r;
             const PageDef& pg = e.pages[p];
             Color acc = e.accents[pg.accent];
-            int head = cardHeaderH(p);
-            rfill(d, r, 12, Theme::card);
-            rstroke(d, r, 12, mixC(Theme::cardLine, acc, 0.20f));
-            rfill(d, { r.x + 14, r.y, r.w - 28, 3 }, 2, alphaC(acc, 200));
+            bool kickSplit = (tr.type == ENGINE_KICK && p == 1);
+            SplitPage ks {};
+            if (kickSplit) ks = kickSplitCards(r);
 
-            int pvw = std::min(260, (int)(r.w * 0.44f));
-            Box pv { r.x + r.w - pvw - 12, r.y + 7, pvw, head - 14 };
-            int titleMax = std::max(40, pv.x - (r.x + 16) - 8);
-            text(d, pg.name, r.x + 16, r.y + 12, 12, acc, false, true, titleMax);
-            text(d, pg.subtitle, r.x + 16, r.y + 28, 8, Theme::muted, false, false, titleMax);
-            if (pv.w > 60 && pv.h > 16) drawPreview(d, tr, p, pv, acc);
+            auto splitHeader = [&](Box cr, int head, const char* title, const char* subtitle,
+                                   Color cacc, bool preview) {
+                rfill(d, cr, 12, Theme::card);
+                rstroke(d, cr, 12, mixC(Theme::cardLine, cacc, 0.20f));
+                rfill(d, { cr.x + 14, cr.y, cr.w - 28, 3 }, 2, alphaC(cacc, 200));
+                int pvw = preview ? std::min(200, (int)(cr.w * 0.40f)) : 0;
+                Box pv { cr.x + cr.w - pvw - 12, cr.y + 5, pvw, head - 10 };
+                int titleX = cr.x + 14;
+                int subX = titleX + textW(title, 12, true) + 10;
+                int subMax = (preview ? pv.x - subX - 8 : cr.x + cr.w - subX - 12);
+                text(d, title, titleX, cr.y + 12, 12, cacc, false, true);
+                if (subMax > 20) text(d, subtitle, subX, cr.y + 14, 8, Theme::muted, false, false, subMax);
+                if (preview && pv.w > 60 && pv.h > 12) drawPreview(d, tr, p, pv, cacc);
+            };
+
+            int head = cardHeaderH(p);
+            if (kickSplit) {
+                splitHeader(ks.body, ks.bodyHead, "BODY", "phase, timbre", Theme::amber, false);
+                splitHeader(ks.filter, ks.filterHead, "FILTER", "LP < > HP, 24 dB", Theme::cyan, true);
+            } else {
+                rfill(d, r, 12, Theme::card);
+                rstroke(d, r, 12, mixC(Theme::cardLine, acc, 0.20f));
+                rfill(d, { r.x + 14, r.y, r.w - 28, 3 }, 2, alphaC(acc, 200));
+
+                int pvw = std::min(260, (int)(r.w * 0.44f));
+                Box pv { r.x + r.w - pvw - 12, r.y + 7, pvw, head - 14 };
+                int titleMax = std::max(40, pv.x - (r.x + 16) - 8);
+                text(d, pg.name, r.x + 16, r.y + 12, 12, acc, false, true, titleMax);
+                text(d, pg.subtitle, r.x + 16, r.y + 28, 8, Theme::muted, false, false, titleMax);
+                if (pv.w > 60 && pv.h > 16) drawPreview(d, tr, p, pv, acc);
+            }
 
             // Minimal sub-section marks: floating labels and dotted dividers.
-            {
+            if (!kickSplit) {
                 int midY = r.y + head + (r.h - head) / 2;
                 for (int sx = r.x + 14; sx < r.x + r.w - 14; sx += 4)
                     fill(d, { sx, midY, 2, 1 }, alphaC(Theme::faint, 170));
@@ -1453,7 +1505,9 @@ private:
                 int s = slotOfPot(e, first);
                 int cnt = std::min(e.gCount(g), 4 - (s % 4));
                 Box c0 = potCell(first);
-                text(d, e.gName(g), c0.x + 8, c0.y + 6, 8, alphaC(acc, 210), false, true);
+                Color gacc = acc;
+                if (kickSplit) gacc = (first < 12) ? Theme::amber : Theme::cyan;
+                text(d, e.gName(g), c0.x + 8, c0.y + 6, 8, alphaC(gacc, 220), false, true);
                 if ((s % 4) + cnt < 4) {
                     int sx = c0.x + cnt * c0.w;
                     for (int yy = c0.y + 4; yy < c0.y + c0.h - 4; yy += 4)
@@ -1470,7 +1524,9 @@ private:
                 char val[32] = { 0 };
                 potValue(tr, pot, val, sizeof(val));
                 bool hot = (hoverPot == pot);
-                drawKnob(d, cx, cy, rad, potNorm(tr, pot), potDefaultNorm(tr, pot), acc, potCentered(tr, pot),
+                Color kacc = acc;
+                if (kickSplit) kacc = (pot < 12) ? Theme::amber : Theme::cyan;
+                drawKnob(d, cx, cy, rad, potNorm(tr, pot), potDefaultNorm(tr, pot), kacc, potCentered(tr, pot),
                     potLabel(tr, pot), val, hot, potDetentCount(tr, pot));
                 // Fm4 LFO shape: one small waveform symbol per detent, around the knob.
                 if (tr.type == ENGINE_FM4 && pot == 26) {
