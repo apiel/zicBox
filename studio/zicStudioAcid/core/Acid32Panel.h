@@ -167,12 +167,17 @@ public:
                !strcmp(k, "lfoToWave") || !strcmp(k, "pDepth") || !strcmp(k, "envMod");
     }
 
+    // a small-range pot behaves like an encoder with detents
+    bool isDetent(int pot) const { const Param& p = engine.params[pot]; return (p.max - p.min) <= 16.0f; }
+
     void set(int pot, float n)
     {
         n = std::clamp(n, 0.0f, 1.0f);
         Param& p = param(pot);
         p.set(p.min + n * (p.max - p.min));
     }
+
+    void setValue(int pot, float v) { param(pot).set(v); }
 
     void reset(int pot) { set(pot, defaults[pot]); }
 

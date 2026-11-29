@@ -984,8 +984,15 @@ public:
             chromeDirty = true;
         } else if (dragKind == DragKnob && dragPot >= 0) {
             Track& tr = *tracks[selectedTrack.load()];
-            float n = std::clamp(dragStartNorm + (dragStartY - p.y) / 190.0f, 0.0f, 1.0f);
-            setPanelNorm(tr, dragPot, n);
+            if (potIsDetent(tr, dragPot)) {
+                // encoder feel: each 16 px of travel is one detent
+                Param& prm = potParam(tr, dragPot);
+                int steps = (int)std::lround((dragStartY - p.y) / 16.0f);
+                setPanelValue(tr, dragPot, std::clamp(dragStartValue + steps * prm.step, prm.min, prm.max));
+            } else {
+                float n = std::clamp(dragStartNorm + (dragStartY - p.y) / 190.0f, 0.0f, 1.0f);
+                setPanelNorm(tr, dragPot, n);
+            }
             panelDirty = true;
         } else if (dragKind == DragMasterKnob && dragFx != FxNone) {
             float n = std::clamp(dragStartNorm + (dragStartY - p.y) / 190.0f, 0.0f, 1.0f);
@@ -1072,6 +1079,7 @@ private:
     int dragPot = -1;
     float dragStartY = 0.0f;
     float dragStartNorm = 0.0f;
+    float dragStartValue = 0.0f;
     int dragFx = FxNone;
 
     // sidebar geometry
@@ -1189,14 +1197,24 @@ private:
     }
 
     void drawKnob(Draw& d, int cx, int cy, int r, float n, float defNorm, Color accent, bool centered,
-        const char* label, const char* value, bool hover)
+        const char* label, const char* value, bool hover, int detents = 0)
     {
         Color ring = hover ? Theme::text : Theme::track;
         d.filledCircle({ cx, cy }, r + 6, { Theme::card });
         knobArc(d, cx, cy, r, -135.0f, 135.0f, ring, 4);
 
-        // default / sweet-spot tick
-        if (defNorm >= 0.0f) {
+        if (detents > 1) {
+            // one dot per detent, the current one highlighted
+            int cur = (int)std::lround(std::clamp(n, 0.0f, 1.0f) * (detents - 1));
+            for (int s = 0; s < detents; ++s) {
+                float a = (-135.0f + 270.0f * (float)s / (float)(detents - 1)) * 3.14159265f / 180.0f;
+                int tx = cx + (int)std::lround(std::sin(a) * (r + 7));
+                int ty = cy - (int)std::lround(std::cos(a) * (r + 7));
+                bool on = s == cur;
+                d.filledCircle({ tx, ty }, on ? 2 : 1, { on ? accent : alphaC(Theme::faint, 190) });
+            }
+        } else if (defNorm >= 0.0f) {
+            // default / sweet-spot tick
             float a = (-135.0f + 270.0f * std::clamp(defNorm, 0.0f, 1.0f)) * 3.14159265f / 180.0f;
             int tx = cx + (int)std::lround(std::sin(a) * (r + 7));
             int ty = cy - (int)std::lround(std::cos(a) * (r + 7));
@@ -1264,6 +1282,28 @@ private:
         return tr.fm4Panel->isCentered(pot);
     }
 
+    static Param& potParam(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot);
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot);
+        return tr.fm4Panel->param(pot);
+    }
+
+    static bool potIsDetent(Track& tr, int pot)
+    {
+        if (tr.type == ENGINE_KICK) return tr.kickPanel->isDetent(pot);
+        if (tr.type == ENGINE_ACID) return tr.acidPanel->isDetent(pot);
+        return tr.fm4Panel->isDetent(pot);
+    }
+
+    // number of detents, or 0 for a continuous pot
+    static int potDetentCount(Track& tr, int pot)
+    {
+        if (!potIsDetent(tr, pot)) return 0;
+        const Param& p = potParam(tr, pot);
+        return (int)std::lround((p.max - p.min) / p.step) + 1;
+    }
+
     static void potValue(Track& tr, int pot, char* buf, size_t n)
     {
         if (tr.type == ENGINE_KICK) tr.kickPanel->formatValue(pot, buf, n);
@@ -1284,6 +1324,14 @@ private:
         if (tr.type == ENGINE_KICK) tr.kickPanel->set(pot, n);
         else if (tr.type == ENGINE_ACID) tr.acidPanel->set(pot, n);
         else tr.fm4Panel->set(pot, n);
+    }
+
+    void setPanelValue(Track& tr, int pot, float v)
+    {
+        std::lock_guard<std::mutex> lock(audioMutex);
+        if (tr.type == ENGINE_KICK) tr.kickPanel->setValue(pot, v);
+        else if (tr.type == ENGINE_ACID) tr.acidPanel->setValue(pot, v);
+        else tr.fm4Panel->setValue(pot, v);
     }
 
     void resetPanelPot(Track& tr, int pot)
@@ -1422,12 +1470,12 @@ private:
                 potValue(tr, pot, val, sizeof(val));
                 bool hot = (hoverPot == pot);
                 drawKnob(d, cx, cy, rad, potNorm(tr, pot), potDefaultNorm(tr, pot), acc, potCentered(tr, pot),
-                    potLabel(tr, pot), val, hot);
+                    potLabel(tr, pot), val, hot, potDetentCount(tr, pot));
                 // Fm4 LFO shape: one small waveform symbol per detent, around the knob.
                 if (tr.type == ENGINE_FM4 && pot == 26) {
                     const auto& p = tr.fm4Panel->param(pot);
-                    int count = std::max(2, (int)std::lround(p.max - p.min) + 1);
-                    int cur = (int)std::lround(p.value - p.min);
+                    int count = std::max(2, (int)std::lround((p.max - p.min) / p.step) + 1);
+                    int cur = (int)std::lround((p.value - p.min) / p.step);
                     for (int s = 0; s < count; ++s) {
                         float a = (-135.0f + 270.0f * (float)s / (float)(count - 1)) * 3.14159265f / 180.0f;
                         int off = rad + 14;
@@ -2066,6 +2114,7 @@ private:
         dragPot = pot;
         dragStartY = (float)p.y;
         dragStartNorm = potNorm(tr, pot);
+        dragStartValue = potRaw(tr, pot);
         (void)shift;
     }
 
@@ -2074,8 +2123,14 @@ private:
         int pot = knobAt(p);
         if (pot < 0) return;
         Track& tr = *tracks[selectedTrack.load()];
-        float n = std::clamp(potNorm(tr, pot) + dir * (shift ? 0.10f : 0.03f), 0.0f, 1.0f);
-        setPanelNorm(tr, pot, n);
+        if (potIsDetent(tr, pot)) {
+            // one wheel notch = one detent
+            Param& prm = potParam(tr, pot);
+            setPanelValue(tr, pot, std::clamp(prm.value + (dir > 0 ? prm.step : -prm.step), prm.min, prm.max));
+        } else {
+            float n = std::clamp(potNorm(tr, pot) + dir * (shift ? 0.10f : 0.03f), 0.0f, 1.0f);
+            setPanelNorm(tr, pot, n);
+        }
         panelDirty = true;
     }
 

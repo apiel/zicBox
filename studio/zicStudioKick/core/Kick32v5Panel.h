@@ -141,6 +141,8 @@ public:
         p.set(p.min + n * (p.max - p.min));
     }
 
+    void setValue(int pot, float v) { param(pot).set(v); }
+
     void reset(int pot) { set(pot, defaults[pot]); }
 
     // Raw ADC reading 0..1 (hardware): one-pole smoothing + dead band against jitter
@@ -162,6 +164,9 @@ public:
     }
 
     bool isCentered(int pot) { return param(pot).min < 0.0f && param(pot).max > 0.0f && std::abs(param(pot).min + param(pot).max) < 0.001f; }
+
+    // a small-range pot behaves like an encoder with detents
+    bool isDetent(int pot) const { const Param& p = engine.params[pot]; return (p.max - p.min) <= 16.0f; }
 
 private:
     float defaults[POTS];
