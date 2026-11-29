@@ -1188,31 +1188,6 @@ private:
         }
     }
 
-    // A small waveform drawn as a ring around the wave knob, morphing with it.
-    void waveRing(Draw& d, int cx, int cy, int r, float n, Color c)
-    {
-        int R = r + 10;
-        int px = 0, py = 0;
-        int kind = n < 0.25f ? 0 : (n < 0.5f ? 1 : (n < 0.75f ? 2 : 3));
-        int cycles = 2;
-        for (int i = 0; i <= 120; ++i) {
-            float a = i * 6.2831853f / 120.0f;
-            float t = (a / 6.2831853f) * cycles;
-            float u = t - std::floor(t);
-            float v;
-            if (kind == 0) v = std::sin(t * 6.2831853f);
-            else if (kind == 1) v = 1.0f - 4.0f * std::fabs(u - 0.5f);
-            else if (kind == 2) v = u < 0.5f ? 1.0f : -1.0f;
-            else v = u * 2.0f - 1.0f;
-            int rr = R + (int)std::lround(v * 3.0f);
-            int x = cx + (int)std::lround(std::cos(a) * rr);
-            int y = cy + (int)std::lround(std::sin(a) * rr);
-            if (i) d.line({ px, py }, { x, y }, { alphaC(c, 150) });
-            px = x;
-            py = y;
-        }
-    }
-
     void drawKnob(Draw& d, int cx, int cy, int r, float n, float defNorm, Color accent, bool centered,
         const char* label, const char* value, bool hover)
     {
@@ -1448,8 +1423,21 @@ private:
                 bool hot = (hoverPot == pot);
                 drawKnob(d, cx, cy, rad, potNorm(tr, pot), potDefaultNorm(tr, pot), acc, potCentered(tr, pot),
                     potLabel(tr, pot), val, hot);
-                if (tr.type == ENGINE_KICK && pot == 5) waveRing(d, cx, cy, rad, potNorm(tr, pot), acc);
-                if (tr.type == ENGINE_ACID && pot == 2) waveRing(d, cx, cy, rad, potNorm(tr, pot), acc);
+                // Fm4 LFO shape: one small waveform symbol per detent, around the knob.
+                if (tr.type == ENGINE_FM4 && pot == 26) {
+                    const auto& p = tr.fm4Panel->param(pot);
+                    int count = std::max(2, (int)std::lround(p.max - p.min) + 1);
+                    int cur = (int)std::lround(p.value - p.min);
+                    for (int s = 0; s < count; ++s) {
+                        float a = (-135.0f + 270.0f * (float)s / (float)(count - 1)) * 3.14159265f / 180.0f;
+                        int off = rad + 14;
+                        int ix = cx + (int)std::lround(std::sin(a) * off);
+                        int iy = cy - (int)std::lround(std::cos(a) * off);
+                        int kind = (s == 0) ? 0 : (s == 1) ? 1 : (s == 2) ? 3 : 2; // sine, tri, saw, square
+                        waveGlyph(d, ix - 5, iy - 3, 11, 7, kind,
+                            (s == cur) ? acc : alphaC(Theme::muted, 150));
+                    }
+                }
             }
         }
     }
