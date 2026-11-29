@@ -2042,7 +2042,7 @@ private:
             for (int k = 0; k < 3; ++k) {
                 int lx = masterRowRect.x + 16 + k * 6;
                 vline(d, lx, masterRowRect.y + 7, 13, alphaC(Theme::cyan, 170));
-                fill(d, { lx - 3, masterRowRect.y + 9 + k * 3, 7, 3 }, mv ? Theme::cyan : Theme::muted);
+                fill(d, { lx - 1, masterRowRect.y + 9 + k * 3, 3, 3 }, mv ? Theme::cyan : Theme::muted);
             }
             fill(d, masterVolRect, Theme::cell);
             fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::cyan);
