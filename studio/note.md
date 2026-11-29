@@ -1,4 +1,14 @@
 in studio/zicStudio
+algo visual is not working anymore
+
+in studio/zicStudio
+the master button is not clickable, only FX button is, i would like the whole thing to be...
+
+in studio/zicStudio
+there is an issue of view refreshing between master and the other views... thing does not get fully refresh, there are still someartifact from previous view.
+
+
+in studio/zicStudio
 we need a way to trigger a sound, with computer keyboard, but i would say also from UI.
 
 in studio/zicStudio

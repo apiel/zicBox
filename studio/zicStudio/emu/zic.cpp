@@ -626,12 +626,12 @@ void audioWorker(snd_pcm_t* pcm)
 
 namespace Theme {
 const Color bg { 10, 12, 16, 255 };
-const Color panelBg { 12, 14, 18, 255 };
-const Color card { 17, 19, 25, 255 };
-const Color cardLine { 31, 34, 44, 255 };
-const Color cell { 26, 28, 36, 255 };
-const Color track { 44, 47, 58, 255 };
-const Color cap { 28, 30, 39, 255 };
+const Color panelBg { 14, 16, 20, 255 };
+const Color card { 20, 23, 30, 255 };
+const Color cardLine { 44, 48, 60, 255 };
+const Color cell { 28, 32, 40, 255 };
+const Color track { 36, 40, 50, 255 };
+const Color cap { 24, 27, 35, 255 };
 const Color text { 234, 236, 242, 255 };
 const Color muted { 126, 131, 148, 255 };
 const Color faint { 68, 72, 88, 255 };
@@ -792,11 +792,11 @@ static Layout makeLayout(int w, int h)
     l.content = { sb, 0, w - sb, h };
     Box c = l.content;
     int pad = 8;
-    int visualH = std::clamp((int)(c.h * 0.20f), 130, 250);
-    int seqH = std::clamp((int)(c.h * 0.395f), 250, 470);
+    int visualH = std::clamp((int)(c.h * 0.18f), 120, 200);
+    int seqH = std::clamp((int)(c.h * 0.50f), 300, 560);
     int cardsH = c.h - visualH - seqH;
-    if (cardsH < 260) { // too short: give the cards room, shrink the visual
-        int need = 260 - cardsH;
+    if (cardsH < 220) { // too short: give the cards room, shrink the visual
+        int need = 220 - cardsH;
         int take = std::min(need, visualH - 90);
         visualH -= take;
         cardsH += take;
@@ -1233,7 +1233,7 @@ private:
             knobArc(d, cx, cy, r, from, to, alphaC(accent, hover ? 70 : 32), hover ? 12 : 9);
             knobArc(d, cx, cy, r, from, to, accent, 5);
         }
-        d.filledCircle({ cx, cy }, (int)(r * 0.72f), { hover ? Color { 52, 56, 70, 255 } : Theme::cardLine });
+        d.filledCircle({ cx, cy }, (int)(r * 0.72f), { hover ? Theme::track : Theme::cardLine });
         d.filledCircle({ cx, cy }, (int)(r * 0.66f), { Theme::cap });
         float a = to * 3.14159265f / 180.0f;
         int ix0 = cx + (int)(std::sin(a) * r * 0.28f);
@@ -1441,23 +1441,24 @@ private:
             text(d, pg.subtitle, r.x + 16, r.y + 28, 8, Theme::muted, false, false, titleMax);
             if (pv.w > 60 && pv.h > 16) drawPreview(d, tr, p, pv, acc);
 
-            // grouped sub-sections: a faint region with a label tab on its edge
+            // Minimal sub-section marks: floating labels and dotted dividers.
+            {
+                int midY = r.y + head + (r.h - head) / 2;
+                for (int sx = r.x + 14; sx < r.x + r.w - 14; sx += 4)
+                    fill(d, { sx, midY, 2, 1 }, alphaC(Theme::faint, 170));
+            }
             for (int g = 0; g < e.groupCount; ++g) {
                 int first = e.gFirst(g);
                 if (pageOfPot(e, first) != p) continue;
                 int s = slotOfPot(e, first);
                 int cnt = std::min(e.gCount(g), 4 - (s % 4));
                 Box c0 = potCell(first);
-                int rad = knobR(c0);
-                int cy = knobCenterY(c0, rad);
-                int top = cy - rad - 10;
-                Box region { c0.x + 2, top, cnt * c0.w - 4, cy + rad + (rad >= 20 ? 32 : 26) - top };
-                rfill(d, region, 10, Color { 255, 255, 255, 4 });
-                rstroke(d, region, 10, alphaC(acc, 38));
-                int pw = textW(e.gName(g), 8, true) + 14;
-                Box tab { region.x + 10, region.y - 7, pw, 14 };
-                rfill(d, tab, 6, Theme::card);
-                text(d, e.gName(g), tab.x + 7, tab.y + 3, 8, alphaC(acc, 240), false, true);
+                text(d, e.gName(g), c0.x + 8, c0.y + 6, 8, alphaC(acc, 210), false, true);
+                if ((s % 4) + cnt < 4) {
+                    int sx = c0.x + cnt * c0.w;
+                    for (int yy = c0.y + 4; yy < c0.y + c0.h - 4; yy += 4)
+                        fill(d, { sx, yy, 1, 2 }, alphaC(Theme::faint, 170));
+                }
             }
 
             for (int s = 0; s < 8; ++s) {
@@ -1911,7 +1912,7 @@ private:
         int x = layout.sidebar.x;
         int w = layout.sidebar.w;
         int H = layout.sidebar.h;
-        fill(d, layout.sidebar, Color { 14, 16, 21, 255 });
+        fill(d, layout.sidebar, Theme::panelBg);
         vline(d, w - 1, 0, H, Theme::cardLine);
 
         text(d, "zic", x + 12, 10, 16, Theme::text, false, true);
@@ -1973,7 +1974,7 @@ private:
         {
             bool mv = masterView.load();
             bool hot = masterRowRect.contains(mousePos);
-            rfill(d, masterRowRect, 7, mv ? Color { 30, 34, 44, 255 } : (hot ? Color { 24, 27, 34, 255 } : Theme::card));
+            rfill(d, masterRowRect, 7, mv ? Theme::track : (hot ? Theme::cell : Theme::card));
             rstroke(d, masterRowRect, 7, mv ? Theme::cyan : Theme::cardLine);
             // small mixer glyph instead of a track number
             for (int k = 0; k < 3; ++k) {
@@ -1996,7 +1997,7 @@ private:
             Track& tr = *tracks[i];
             bool sel = selectedTrack.load() == i;
             Box row = trackRowRect[i];
-            rfill(d, row, 7, sel ? Color { 30, 34, 44, 255 } : Theme::card);
+            rfill(d, row, 7, sel ? Theme::track : Theme::card);
             rstroke(d, row, 7, sel ? tr.color : Theme::cardLine);
 
             fill(d, { row.x + 7, row.y + 9, 6, 6 }, tr.color);
@@ -2021,7 +2022,7 @@ private:
             Box cg { row.x + 68, row.y + 22, 14, 14 };
             trackCogRect[i] = cg;
             bool chot = cg.contains(mousePos);
-            rfill(d, cg, 4, chot ? Color { 48, 52, 64, 255 } : Theme::cell);
+            rfill(d, cg, 4, chot ? Theme::track : Theme::cell);
             if (icoCog) icoCog({ cg.x + 1, cg.y + 1 }, { 12, 12 }, Theme::muted);
             else rstroke(d, cg, 4, Theme::muted);
         }
@@ -2085,14 +2086,14 @@ private:
         int x = std::min(cog.x, layout.sidebar.x + layout.sidebar.w - w - 8);
         int y = std::min(cog.y + cog.h + 2, layout.sidebar.h - h - 8);
         engineMenuRect = { x, y, w, h };
-        rfill(d, engineMenuRect, 8, Color { 22, 25, 33, 255 });
+        rfill(d, engineMenuRect, 8, Theme::panelBg);
         rstroke(d, engineMenuRect, 8, Theme::cyan);
         for (int i = 0; i < ENGINE_COUNT; ++i) {
             Box o { x + 5, y + 5 + i * 26, w - 10, 24 };
             engineMenuOpt[i] = o;
             bool hot = o.contains(mousePos);
             bool cur = tracks[engineMenuTrack]->type == i;
-            rfill(d, o, 5, hot ? Color { 38, 43, 56, 255 } : Theme::card);
+            rfill(d, o, 5, hot ? Theme::track : Theme::card);
             d.filledCircle({ o.x + 12, o.y + 12 }, 4, { i == 0 ? Theme::amber : (i == 1 ? Theme::cyan : Theme::violet) });
             text(d, engineName(i), o.x + 22, o.y + 7, 8, cur ? Theme::text : Theme::muted, false, true);
             if (cur) textR(d, "ACTIVE", o.x + o.w - 8, o.y + 7, 8, Theme::cyan);
@@ -2176,7 +2177,7 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         Box s = layout.seq;
-        fill(d, s, Color { 14, 16, 21, 255 });
+        fill(d, s, Theme::panelBg);
         hline(d, s.x, s.y, s.w, Theme::cardLine);
         seqToolbar();
         seqComputeGeometry();
@@ -2191,7 +2192,7 @@ private:
 
         auto tab = [&](Box b, const char* txt, bool active) {
             bool hot = b.contains(mousePos);
-            rfill(d, b, 6, active ? Theme::neon : (hot ? Color { 40, 43, 54, 255 } : Theme::card));
+            rfill(d, b, 6, active ? Theme::neon : (hot ? Theme::track : Theme::card));
             rstroke(d, b, 6, Theme::cardLine);
             text(d, txt, b.x + b.w / 2, b.y + 4, 8, active ? Theme::bg : Theme::muted, true, true);
         };
@@ -2206,7 +2207,7 @@ private:
         text(d, "CLEAR", seqClear.x + 15, seqClear.y + 5, 8, Theme::text, false, true);
         auto sym = [&](Box b, const char* txt) {
             bool hot = b.contains(mousePos);
-            rfill(d, b, 6, hot ? Color { 37, 41, 51, 255 } : Theme::cell);
+            rfill(d, b, 6, hot ? Theme::track : Theme::cell);
             rstroke(d, b, 6, Theme::cardLine);
             text(d, txt, b.x + b.w / 2, b.y + 3, 12, Theme::text, true, true);
         };
@@ -2225,7 +2226,7 @@ private:
         for (int i = 0; i < 5; ++i) {
             Box b = stripRect[i];
             bool hot = b.contains(mousePos);
-            rfill(d, b, 6, hot ? Color { 40, 43, 54, 255 } : Theme::cell);
+            rfill(d, b, 6, hot ? Theme::track : Theme::cell);
             rstroke(d, b, 6, Theme::cardLine);
             char v[32];
             bool active = false;
@@ -2294,7 +2295,7 @@ private:
     void drawSynthGrid(Draw& d, Track& tr)
     {
         Box g = seqGridRect;
-        fill(d, g, Color { 14, 16, 21, 255 });
+        fill(d, g, Theme::panelBg);
         Box grid = seqGridRectDraw;
         Box scroll = seqScrollRect;
         int base = seqState[tr.index].base;
@@ -2303,14 +2304,14 @@ private:
         float cellH = seqCellH;
         float cellW = seqCellW;
 
-        rfill(d, grid, 8, Color { 13, 14, 18, 255 });
+        rfill(d, grid, 8, Theme::panelBg);
         rstroke(d, grid, 8, Theme::cardLine);
         for (int row = 0; row < rows; ++row) {
             int midi = base + (rows - 1 - row);
             int k = ((midi % 12) + 12) % 12;
             bool black = (k == 1 || k == 3 || k == 6 || k == 8 || k == 10);
             int y = grid.y + (int)(row * cellH);
-            if (black) fill(d, { grid.x, y, grid.w, (int)std::ceil(cellH) }, Color { 15, 16, 22, 255 });
+            if (black) fill(d, { grid.x, y, grid.w, (int)std::ceil(cellH) }, Theme::bg);
             bool isC = k == 0;
             hline(d, grid.x, y, grid.w, alphaC(Theme::text, isC ? 26 : 9));
             if (isC || cellH >= 12) {
@@ -2355,7 +2356,7 @@ private:
         else drawSteps(tr.fm4Seq->steps, plen);
 
         // scrollbar
-        rfill(d, scroll, 4, Color { 20, 22, 28, 255 });
+        rfill(d, scroll, 4, Theme::cell);
         rstroke(d, scroll, 4, Theme::cardLine);
         int total = 128, view = rows;
         int scrollable = std::max(1, total - view);
@@ -2390,7 +2391,7 @@ private:
     void drawMaster(Draw& d)
     {
         Box a = layout.content;
-        fill(d, a, Color { 12, 14, 18, 255 });
+        fill(d, a, Theme::panelBg);
         masterAnim += 0.02f;
 
         if (icoAudio) icoAudio({ a.x + 36, a.y + 18 }, { 24, 24 }, Theme::cyan);
@@ -2955,7 +2956,7 @@ private:
         int w = std::clamp((int)(a.w * 0.62f), 520, 900);
         int h = std::clamp((int)(a.h * 0.66f), 380, 700);
         modalRect = { a.x + (a.w - w) / 2, a.y + (a.h - h) / 2, w, h };
-        rfill(d, modalRect, 10, Color { 16, 18, 24, 255 });
+        rfill(d, modalRect, 10, Theme::card);
         rstroke(d, modalRect, 10, Theme::cyan);
         text(d, "SYSTEM MONITOR", modalRect.x + 16, modalRect.y + 12, 16, Theme::text, false, true);
         char buf[64];
