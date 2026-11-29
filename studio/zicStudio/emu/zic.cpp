@@ -1494,8 +1494,8 @@ private:
             }
 
             // Minimal sub-section marks: floating labels and dotted dividers.
+            int midY = r.y + r.h / 2 + std::max(6, head / 5);
             if (!kickSplit) {
-                int midY = r.y + head + (r.h - head) / 2;
                 for (int sx = r.x + 14; sx < r.x + r.w - 14; sx += 4)
                     fill(d, { sx, midY, 2, 1 }, alphaC(Theme::faint, 170));
             }
@@ -1510,7 +1510,13 @@ private:
                 text(d, e.gName(g), c0.x + 8, c0.y + 6, 8, alphaC(gacc, 220), false, true);
                 if ((s % 4) + cnt < 4) {
                     int sx = c0.x + cnt * c0.w;
-                    for (int yy = c0.y + 4; yy < c0.y + c0.h - 4; yy += 4)
+                    int y0 = c0.y + 4;
+                    int y1 = c0.y + c0.h - 4;
+                    if (!kickSplit) {
+                        if (s < 4) y1 = midY - 2;
+                        else y0 = midY + 2;
+                    }
+                    for (int yy = y0; yy < y1; yy += 4)
                         fill(d, { sx, yy, 1, 2 }, alphaC(Theme::faint, 170));
                 }
             }
