@@ -1945,7 +1945,7 @@ private:
         int x = layout.sidebar.x;
         int w = layout.sidebar.w;
         int H = layout.sidebar.h;
-        cpuRect = { x + 12, 36, w - 24, 152 };
+        cpuRect = { x + 12, 36, w - 24, 102 };
         masterRowRect = { x + 8, cpuRect.y + cpuRect.h + 12, w - 16, 46 };
         masterVolRect = { masterRowRect.x + 40, masterRowRect.y + 8, masterRowRect.w - 90, 6 };
         masterFxPillRect = { masterRowRect.x + masterRowRect.w - 46, masterRowRect.y + 5, 42, 16 };
@@ -2080,12 +2080,12 @@ private:
             text(d, "M", mr.x + 9, mr.y + 4, 8, tr.mute ? Theme::bg : Theme::muted, true, true);
             text(d, "S", sr.x + 9, sr.y + 4, 8, tr.solo ? Theme::bg : Theme::muted, true, true);
 
-            text(d, engineName(tr.type), row.x + 18, row.y + 24, 8, Theme::muted, false, true);
-            Box cg { row.x + 68, row.y + 22, 14, 14 };
+            text(d, engineName(tr.type), row.x + 30, row.y + 24, 8, Theme::muted, false, true);
+            Box cg { row.x + 10, row.y + 22, 14, 14 };
             trackCogRect[i] = cg;
             bool chot = cg.contains(mousePos);
             rfill(d, cg, 4, chot ? Theme::track : Theme::cell);
-            if (icoCog) icoCog({ cg.x + 1, cg.y + 1 }, { 12, 12 }, Theme::muted);
+            if (icoCog) icoCog({ cg.x + 1, cg.y + 1 }, { 10, 10 }, Theme::muted);
             else rstroke(d, cg, 4, Theme::muted);
         }
 
@@ -2100,7 +2100,7 @@ private:
         } else {
             if (icoPlay) icoPlay({ licx, playBtnRect.y + 10 }, { 14, 14 }, Theme::text);
         }
-        text(d, playing ? "STOP" : "PLAY", playBtnRect.x + 32, playBtnRect.y + 10, 12,
+        text(d, playing ? "STOP" : "PLAY", playBtnRect.x + 36, playBtnRect.y + 10, 12,
             playing ? Theme::bg : Theme::text, false, true);
 
         rfill(d, bpmMinusRect, 7, Theme::card);

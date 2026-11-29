@@ -1,4 +1,7 @@
 in studio/zicStudio
+resizing the windows doesnt work. We can resize smaller, but resizing bigger show black rectangle on top and bottom which are in the area bigger than the ogiginal size.
+
+in studio/zicStudio
 algo visual is not working anymore
 
 in studio/zicStudio
@@ -6,6 +9,9 @@ the master button is not clickable, only FX button is, i would like the whole th
 
 in studio/zicStudio
 there is an issue of view refreshing between master and the other views... thing does not get fully refresh, there are still someartifact from previous view.
+
+in studio/zicStudio
+the mixer cutom icon is ugly. Need to make the gray rectangle smaller
 
 
 in studio/zicStudio
