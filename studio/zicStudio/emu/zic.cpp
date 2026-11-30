@@ -918,6 +918,24 @@ public:
 
     void tick()
     {
+        // the kick's decay lane follows the knobs and the tempo live
+        {
+            Track& st = *tracks[selectedTrack.load()];
+            if (st.type == ENGINE_KICK && !masterView.load()) {
+                Param* pr = st.kick->getParams();
+                uint32_t h = 2166136261u;
+                for (size_t i = 0, n = st.kick->getParamCount(); i < n; ++i) {
+                    uint32_t b;
+                    std::memcpy(&b, &pr[i].value, sizeof(b));
+                    h = (h ^ b) * 16777619u;
+                }
+                float bpm = transportBpm.load();
+                uint32_t b;
+                std::memcpy(&b, &bpm, sizeof(b));
+                h = (h ^ b) * 16777619u;
+                if (h != kickLaneHash) { kickLaneHash = h; seqDirty = true; }
+            }
+        }
         auto now = std::chrono::steady_clock::now();
         if (now - chromeTextAt >= std::chrono::milliseconds(500)) {
             chromeTextAt = now;
@@ -1193,6 +1211,7 @@ private:
     int seqRows = 4;
     float seqCellW = 10.0f;
     float seqCellH = 10.0f;
+    uint32_t kickLaneHash = 0;
     bool seqPainting = false, seqPaintOn = false;
     int synthDragStep = -1, synthDragTrack = -1;
     bool synthDragLen = false, synthDragScroll = false, seqHScrollDrag = false, kickPitchDrag = false;
@@ -2437,12 +2456,13 @@ private:
             int padH = std::clamp((int)(seqCellW * 1.8f), 36, 64);
             seqKickPadRect = { seqGridRectDraw.x, seqGridRectDraw.y + 22, seqGridRectDraw.w, padH };
             int laneTop = seqKickPadRect.y + padH + 26;
-            int free = seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10 - 28; // minus the WAVE label gap
-            int laneH = std::clamp(free * 40 / 100, 60, 150);
+            int free = seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10 - 28; // minus the DECAY label gap
+            int laneH = std::clamp(free * 38 / 100, 50, 110);
             seqKickLaneRect = { seqGridRectDraw.x, laneTop, seqGridRectDraw.w, laneH };
             int waveTop = laneTop + laneH + 28;
             seqKickWaveRect = { seqGridRectDraw.x, waveTop, seqGridRectDraw.w,
-                std::max(30, seqGridRectDraw.y + seqGridRectDraw.h - waveTop - 8) };
+                std::clamp(seqGridRectDraw.y + seqGridRectDraw.h - waveTop - 8, 30, 56) };
+            seqGridRectDraw.h = seqKickWaveRect.y + seqKickWaveRect.h + 8 - seqGridRectDraw.y; // the panel hugs its content
             seqCellH = (float)padH;
             return;
         }
