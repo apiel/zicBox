@@ -1130,7 +1130,7 @@ private:
     int dragFx = FxNone;
 
     // sidebar geometry
-    Box cpuRect, masterRowRect, masterVolRect, masterFxPillRect;
+    Box cpuRect, masterRowRect, masterVolRect;
     Box trackRowRect[TRACK_COUNT], trackVolRect[TRACK_COUNT];
     Box trackMuteRect[TRACK_COUNT], trackSoloRect[TRACK_COUNT], trackCogRect[TRACK_COUNT];
     Box playBtnRect, bpmMinusRect, bpmBoxRect, bpmPlusRect;
@@ -1714,12 +1714,7 @@ private:
             }
         } else {
             if (page == 0) {
-                int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-                d.line({ cx - 20, cy + 9 }, { cx - 4, cy - 7 }, { alphaC(acc, 150) });
-                d.line({ cx - 4, cy - 7 }, { cx + 10, cy - 7 }, { alphaC(acc, 150) });
-                d.filledCircle({ cx - 22, cy + 10 }, 4, { Theme::pink });
-                d.filledCircle({ cx + 12, cy - 8 }, 4, { Theme::cyan });
-                d.filledCircle({ cx + 2, cy + 10 }, 4, { Theme::amber });
+                drawFmAlgorithm(d, tr, { r.x + 6, r.y + 3, r.w - 12, r.h - 9 }, true);
             } else if (page == 1) {
                 float dcy = 0.15f + P(17) * 0.85f;
                 plot([=](float t) { return std::exp(-t / dcy * 2.5f) * (0.55f + 0.45f * P(18)); }, acc);
@@ -1829,30 +1824,99 @@ private:
         }
     }
 
-    void drawFmAlgorithm(Draw& d, Box r, Color acc)
+    // The selected Fm4 algorithm, read from the engine's own routing table:
+    // modulators on the left, flowing right towards the carriers. Operator
+    // levels drive the glow, and dots travel along the links while it sounds.
+    // `compact` is the small icon used in a card header (no text, no motion).
+    void drawFmAlgorithm(Draw& d, Track& tr, Box r, bool compact = false)
     {
-        int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-        int s = std::clamp((int)std::min(r.w, r.h) / 8, 10, 24);
-        int ax = cx - r.w / 5, ay = cy - r.h / 5;
-        int bx = cx + r.w / 5, by = cy - r.h / 5;
-        int b2x = std::min(r.x + r.w - s - 4, bx + s * 2 + 20), b2y = cy - r.h / 5;
-        int ccx = cx - r.w / 5, ccy = cy + r.h / 5;
-        auto edge = [&](int x0, int y0, int x1, int y1) {
-            d.line({ x0, y0 }, { x1, y1 }, { alphaC(acc, 120) });
-            d.filledCircle({ (x0 + x1) / 2, (y0 + y1) / 2 }, 1, { alphaC(acc, 200) });
-        };
-        edge(ccx, ccy, ax, ay);
-        edge(ccx, ccy, bx, by);
-        edge(bx, by, b2x, b2y);
-        auto node = [&](int x, int y, const char* name, Color c) {
-            d.filledCircle({ x, y }, s, { alphaC(c, 60) });
-            d.filledCircle({ x, y }, s - 4, { c });
-            text(d, name, x, y - 4, 8, Theme::bg, true, true);
-        };
-        node(ax, ay, "A", Theme::violet);
-        node(bx, by, "B1", Theme::amber);
-        node(b2x, b2y, "B2", Theme::red);
-        node(ccx, ccy, "C", Theme::cyan);
+        constexpr int OPS = Fm4::OPS;
+        static const char* names[OPS] = { "C", "A", "B1", "B2" };
+        const Color cols[OPS] = { Theme::cyan, Theme::violet, Theme::amber, Theme::red };
+
+        int alg = std::clamp((int)std::lround(tr.fm4->alg.value), 0, 7);
+        const uint8_t* mods = Fm4::ALG_MOD[alg];
+
+        Box a = r;
+        if (!compact) {
+            char buf[24];
+            snprintf(buf, sizeof(buf), "ALGORITHM %d / 8", alg + 1);
+            text(d, buf, r.x + 4, r.y + 2, 8, Theme::muted, false, true);
+            a = { r.x, r.y + 14, r.w, r.h - 14 };
+        }
+        if (a.w < 30 || a.h < 20) return;
+
+        int depth[OPS] = {};
+        for (int pass = 0; pass < OPS; ++pass)
+            for (int j = 0; j < OPS; ++j)
+                for (int k = 0; k < OPS; ++k)
+                    if (mods[j] & (1 << k)) depth[j] = std::max(depth[j], depth[k] + 1);
+        int maxDepth = 0;
+        for (int j = 0; j < OPS; ++j) maxDepth = std::max(maxDepth, depth[j]);
+
+        // Layout: one column per modulation depth, at most two operators per
+        // column (a third one starts a new column), so circles never overlap.
+        int col[OPS], row[OPS], rowsInCol[2 * OPS] = {};
+        int nextCol = 0;
+        for (int dpt = 0; dpt <= maxDepth; ++dpt) {
+            int n = 0;
+            for (int j = 0; j < OPS; ++j) {
+                if (depth[j] != dpt) continue;
+                col[j] = nextCol + n / 2;
+                row[j] = n % 2;
+                rowsInCol[col[j]]++;
+                ++n;
+            }
+            nextCol += std::max(1, (n + 1) / 2);
+        }
+        int cols_n = std::max(1, nextCol);
+
+        const int rad = compact ? std::clamp(a.h / 6, 4, 6) : std::clamp(a.h / 5, 9, 13);
+        int colW = std::min(a.w / cols_n, compact ? 40 : 76);
+        int x0 = a.x + (a.w - colW * cols_n) / 2 + colW / 2;
+        Point pos[OPS];
+        for (int j = 0; j < OPS; ++j) {
+            int n = rowsInCol[col[j]];
+            pos[j] = { x0 + col[j] * colW, a.y + a.h * (row[j] + 1) / (n + 1) - (compact ? 0 : 4) };
+        }
+
+        bool live = !compact && (tr.activeSamples > 0 || transportPlaying.load());
+        double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto lvlOf = [&](int op) { return live ? std::clamp(tr.fm4->liveOp[op] * 1.5f, 0.0f, 1.0f) : 0.0f; };
+
+        int edgeIdx = 0;
+        for (int j = 0; j < OPS; ++j) {
+            for (int k = 0; k < OPS; ++k) {
+                if (!(mods[j] & (1 << k))) continue;
+                float dx = (float)(pos[j].x - pos[k].x), dy = (float)(pos[j].y - pos[k].y);
+                float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+                float ux = dx / len, uy = dy / len;
+                Point p0 { pos[k].x + (int)(ux * (rad + 1)), pos[k].y + (int)(uy * (rad + 1)) };
+                Point p1 { pos[j].x - (int)(ux * (rad + 2)), pos[j].y - (int)(uy * (rad + 2)) };
+                d.line(p0, p1, { alphaC(cols[k], 70 + (int)(120 * lvlOf(k))) });
+                float ah = compact ? 3.0f : 6.0f, aw = compact ? 2.0f : 3.5f;
+                float nx = -uy, ny = ux;
+                d.line(p1, { p1.x - (int)(ux * ah + nx * aw), p1.y - (int)(uy * ah + ny * aw) }, { alphaC(cols[k], 200) });
+                d.line(p1, { p1.x - (int)(ux * ah - nx * aw), p1.y - (int)(uy * ah - ny * aw) }, { alphaC(cols[k], 200) });
+                if (live) {
+                    float t = (float)std::fmod(now * 0.9 + edgeIdx * 0.27, 1.0);
+                    d.filledCircle({ p0.x + (int)((p1.x - p0.x) * t), p0.y + (int)((p1.y - p0.y) * t) }, 2, { alphaC(Theme::text, 200) });
+                }
+                ++edgeIdx;
+            }
+        }
+
+        for (int j = 0; j < OPS; ++j) {
+            float lv = lvlOf(j);
+            if (lv > 0.04f) d.filledCircle(pos[j], rad + 3, { alphaC(cols[j], 20 + (int)(140 * lv)) });
+            d.filledCircle(pos[j], rad, { alphaC(cols[j], 215) });
+            if (compact) continue;
+            text(d, names[j], pos[j].x, pos[j].y - 4, 8, Theme::bg, true, true);
+            std::string tag;
+            if (Fm4::ALG_X[alg] & (1 << j)) tag += "X";
+            if (Fm4::ALG_Y[alg] & (1 << j)) tag += tag.empty() ? "Y" : "+Y";
+            if (!tag.empty()) text(d, ">" + tag, pos[j].x + rad + 5, pos[j].y - 4, 8, Theme::muted);
+        }
     }
 
     // The HIT card from the original Kick panel: min/max waveform over a time
@@ -2030,7 +2094,7 @@ private:
             text(d, buf, wave.x, bottom + 2, 8, Theme::faint);
         } else {
             Box algo { wave.x, wave.y, std::min(wave.w / 2, 280), wave.h - 14 };
-            drawFmAlgorithm(d, algo, Theme::violet);
+            drawFmAlgorithm(d, tr, algo);
             drawRingWave(d, tr, { algo.x + algo.w + 10, wave.y, wave.w - algo.w - 10, wave.h - 14 }, Theme::pink);
             text(d, "MONO FM OUTPUT", wave.x + 4, bottom + 2, 8, Theme::faint);
         }
@@ -2049,8 +2113,7 @@ private:
         int H = layout.sidebar.h;
         cpuRect = { x + 12, 36, w - 24, 102 };
         masterRowRect = { x + 8, cpuRect.y + cpuRect.h + 12, w - 16, 46 };
-        masterVolRect = { masterRowRect.x + 40, masterRowRect.y + 8, masterRowRect.w - 90, 6 };
-        masterFxPillRect = { masterRowRect.x + masterRowRect.w - 46, masterRowRect.y + 5, 42, 16 };
+        masterVolRect = { masterRowRect.x + 10, masterRowRect.y + 29, masterRowRect.w - 24, 6 };
 
         int listTop = masterRowRect.y + masterRowRect.h + 4;
         int listBottom = H - 96;
@@ -2147,20 +2210,13 @@ private:
             bool hot = masterRowRect.contains(mousePos);
             rfill(d, masterRowRect, 7, mv ? Theme::track : (hot ? Theme::cell : Theme::card));
             rstroke(d, masterRowRect, 7, mv ? Theme::cyan : Theme::cardLine);
-            // small mixer glyph instead of a track number
-            for (int k = 0; k < 3; ++k) {
-                int lx = masterRowRect.x + 16 + k * 6;
-                vline(d, lx, masterRowRect.y + 7, 13, alphaC(Theme::cyan, 170));
-                fill(d, { lx - 1, masterRowRect.y + 9 + k * 3, 3, 3 }, mv ? Theme::cyan : Theme::muted);
-            }
+            Color mc = mv ? Theme::cyan : Theme::text;
+            fill(d, { masterRowRect.x + 7, masterRowRect.y + 9, 6, 6 }, Theme::cyan);
+            text(d, "MASTER", masterRowRect.x + 18, masterRowRect.y + 6, 8, mv ? Theme::cyan : Theme::text, false, true);
+            snprintf(buf, sizeof(buf), "%d%%", (int)std::lround(masterVolume.load() * 100));
+            textR(d, buf, masterRowRect.x + masterRowRect.w - 12, masterRowRect.y + 7, 8, mv ? mc : Theme::muted);
             fill(d, masterVolRect, Theme::cell);
             fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::cyan);
-            snprintf(buf, sizeof(buf), "MASTER BUS  %d%%", (int)std::lround(masterVolume.load() * 100));
-            text(d, buf, masterRowRect.x + 40, masterRowRect.y + 24, 8, Theme::muted, false, true);
-            rfill(d, masterFxPillRect, 4, mv ? Theme::cyan : Theme::cell);
-            rstroke(d, masterFxPillRect, 4, Theme::cardLine);
-            text(d, "FX", masterFxPillRect.x + masterFxPillRect.w / 2, masterFxPillRect.y + 4, 8,
-                mv ? Theme::bg : Theme::muted, true, true);
         }
 
         // ---- track list
@@ -2700,13 +2756,13 @@ private:
         if (bpmMinusRect.contains(p)) { transportBpm = std::max(60.0f, transportBpm.load() - (shift ? 10.0f : 1.0f)); chromeDirty = true; return; }
         if (bpmPlusRect.contains(p)) { transportBpm = std::min(300.0f, transportBpm.load() + (shift ? 10.0f : 1.0f)); chromeDirty = true; return; }
         if (bpmBoxRect.contains(p)) { transportBpm = std::clamp(transportBpm.load() + (shift ? 10.0f : 1.0f), 60.0f, 300.0f); chromeDirty = true; return; }
-        if (masterFxPillRect.contains(p)) { masterView = true; fullRedraw = true; return; }
         if (masterVolRect.contains(p)) {
             masterVolume = std::clamp((p.x - masterVolRect.x) / (float)std::max(1, masterVolRect.w), 0.0f, 1.0f);
             dragKind = DragMasterVol;
             chromeDirty = true;
             return;
         }
+        if (masterRowRect.contains(p)) { masterView = true; fullRedraw = true; return; }
         for (int i = 0; i < TRACK_COUNT; ++i) {
             if (trackCogRect[i].contains(p)) { engineMenuTrack = i; fullRedraw = true; return; }
             if (trackMuteRect[i].contains(p)) { tracks[i]->mute = !tracks[i]->mute; chromeDirty = true; return; }
@@ -3644,6 +3700,8 @@ int main()
         if (!std::getenv("ZIC_TRACK")) selectedTrack = 0;
         transportPlaying = true;
     }
+    if (const char* fa = std::getenv("ZIC_FM_ALG")) // screenshots: pick the Fm4 algorithm (1..8)
+        for (auto& tp : tracks) tp->fm4->alg.set((float)(std::clamp(atoi(fa), 1, 8) - 1));
     if (std::getenv("ZIC_PLAY")) transportPlaying = true;
     if (std::getenv("ZIC_MASTER")) { masterView = true; ui.invalidateAll(); }
 
