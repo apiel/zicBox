@@ -135,6 +135,13 @@ struct Track {
     kick_ui::Capture kickCap;
     int kickScopePos = -1;
 
+    // Offline render of the kick with the current knob values, so the HIT card
+    // shows the whole 600 ms without the sequencer having to play it.
+    std::unique_ptr<Kick32v5> kickPreview;
+    float prevLo[kick_ui::Capture::N] = {}, prevHi[kick_ui::Capture::N] = {};
+    uint64_t prevSig = 0;
+    bool prevValid = false;
+
     std::unique_ptr<Acid32> acid;
     std::unique_ptr<Acid32Panel::Panel> acidPanel;
     std::unique_ptr<AcidSequencer> acidSeq;
@@ -171,6 +178,7 @@ struct Track {
         , color(c)
     {
         kick = std::make_unique<Kick32v5>(SAMPLE_RATE);
+        kickPreview = std::make_unique<Kick32v5>(SAMPLE_RATE);
         kickPanel = std::make_unique<Kick32v5Panel::Panel>(*kick);
         kickSeq = std::make_unique<Sequencer>(SAMPLE_RATE);
 
@@ -181,6 +189,36 @@ struct Track {
         fm4 = std::make_unique<Fm4>(SAMPLE_RATE);
         fm4Panel = std::make_unique<Fm4Panel::Panel>(*fm4);
         fm4Seq = std::make_unique<Fm4Sequencer>(SAMPLE_RATE);
+    }
+
+    // Re-render the preview if any kick parameter (or the note) changed.
+    void refreshKickPreview()
+    {
+        Param* src = kick->getParams();
+        size_t n = kick->getParamCount();
+        uint64_t sig = 1469598103934665603ull ^ (uint64_t)kickCap.note;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &src[i].value, sizeof(bits));
+            sig = (sig ^ bits) * 1099511628211ull;
+        }
+        if (prevValid && sig == prevSig) return;
+        Param* dst = kickPreview->getParams();
+        for (size_t i = 0; i < n; ++i) dst[i].set(src[i].value);
+        kickPreview->noteOn((uint8_t)std::clamp(kickCap.note, 0, 127), 1.0f);
+        const int spb = std::max(1, (int)(SAMPLE_RATE * kick_ui::Capture::MS_PER_BUCKET / 1000.0f));
+        for (int b = 0; b < kick_ui::Capture::N; ++b) {
+            float lo = 0.0f, hi = 0.0f;
+            for (int k = 0; k < spb; ++k) {
+                float v = kickPreview->sample();
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            prevLo[b] = lo;
+            prevHi[b] = hi;
+        }
+        prevSig = sig;
+        prevValid = true;
     }
 
     void setType(int t)
@@ -870,6 +908,7 @@ public:
         mousePos = mouse;
         mouseInside = inside;
         bool mv = masterView.load();
+        bool visualStale = panelDirty || fullRedraw;
 
         if (fullRedraw) {
             d.clear();
@@ -909,7 +948,7 @@ public:
 
         // dynamic layers: the spectrum/waveform is updated at half rate, the
         // playhead and meters stay at the full frame rate
-        if (!mv && ((visualPhase++ & 1) == 0)) drawVisual(d);
+        if (!mv && (((visualPhase++ & 1) == 0) || visualStale)) drawVisual(d);
         if (sidebarCache.valid) {
             sidebarCache.restore(d);
             drawSidebarOverlay(d);
@@ -1032,7 +1071,7 @@ public:
         }
         if (k >= sf::Keyboard::Key::Num1 && k <= sf::Keyboard::Key::Num8) {
             selectedTrack = (int)k - (int)sf::Keyboard::Key::Num1;
-            masterView = false;
+            if (masterView.exchange(false)) fullRedraw = true;
             chromeDirty = panelDirty = seqDirty = true;
             return;
         }
@@ -1614,8 +1653,29 @@ private:
                     return f + peak * 0.8f;
                 }, acc);
             } else if (page == 2) {
-                float drive = 1.0f + P(16) * 14.0f;
-                plot([=](float t) { float x = t * 2 - 1; return std::tanh(x * drive) / std::tanh(drive); }, acc);
+                // transfer curve in -> out, centred, with the live operating point
+                float drive = 1.0f + P(16) * 7.0f;
+                float wrap = P(17);
+                float cy = r.y + (r.h - 3) * 0.5f, ay = (r.h - 3) * 0.42f;
+                hline(d, r.x, (int)cy, r.w, alphaC(Theme::text, 30));
+                vline(d, r.x + r.w / 2, r.y, r.h - 3, alphaC(Theme::text, 30));
+                auto tf = [&](float x) {
+                    float y = std::tanh(x * drive) / std::tanh(drive);
+                    if (wrap > 0.001f) { // wrap folds the signal back on itself
+                        float f = std::sin(y * (1.0f + wrap * 2.0f) * 1.5707963f);
+                        y = y + (f - y) * std::min(1.0f, wrap * 1.5f);
+                    }
+                    return std::clamp(y, -1.0f, 1.0f);
+                };
+                int py = 0;
+                for (int i = 0; i < n; ++i) {
+                    float x = n > 1 ? i / (float)(n - 1) * 2.0f - 1.0f : 0.0f;
+                    int y = (int)(cy - tf(x) * ay);
+                    if (i) d.line({ r.x + i - 1, py }, { r.x + i, y }, { acc });
+                    py = y;
+                }
+                float lp = std::clamp(tr.kick->livePre, -1.0f, 1.0f);
+                d.filledCircle({ r.x + (int)((lp * 0.5f + 0.5f) * (r.w - 1)), (int)(cy - tf(lp) * ay) }, 2, { Theme::text });
             } else {
                 float click = P(28);
                 plot([=](float t) { return std::exp(-t * (14.0f - click * 8.0f)) + 0.25f * std::sin(t * 50.0f) * click; }, acc);
@@ -1802,6 +1862,13 @@ private:
         auto& cap = tr.kickCap;
         auto& eng = *tr.kick;
         const float totalMs = kick_ui::Capture::N * kick_ui::Capture::MS_PER_BUCKET;
+
+        // This card is redrawn on top of itself several times a second, so it
+        // must start from a clean background or every translucent layer piles
+        // up into solid white / amber.
+        fill(d, r, Theme::panelBg);
+        rstroke(d, r, 10, Theme::cardLine);
+
         int anW = std::clamp(r.w / 5, 140, 320);
         Box L { r.x + 16, r.y + 26, r.w - anW - 44, r.h - 44 };
         Box A { r.x + r.w - anW - 14, r.y + 26, anW, r.h - 44 };
@@ -1812,43 +1879,66 @@ private:
         Box G { L.x, S.y + S.h + 10, L.w, L.h - (int)waveH - 10 };
         auto X = [&](float ms) { return L.x + (int)(L.w * ms / totalMs); };
 
+        // lane backgrounds
+        fill(d, S, alphaC(Theme::bg, 110));
+        fill(d, G, alphaC(Theme::bg, 150));
+
         // time grid
         for (int ms = 100; ms < (int)totalMs; ms += 100) {
-            vline(d, X((float)ms), S.y, L.h, alphaC(Theme::text, 12));
+            vline(d, X((float)ms), S.y, S.h, alphaC(Theme::text, 14));
+            vline(d, X((float)ms), G.y, G.h, alphaC(Theme::text, 14));
             char b[16];
             snprintf(b, sizeof(b), "%d ms", ms);
             text(d, b, X((float)ms) - 4, G.y + G.h + 4, 8, Theme::faint);
         }
 
-        // waveform: min/max per half millisecond
-        float mid = S.y + S.h * 0.5f, amp = S.h * 0.48f;
-        hline(d, S.x, (int)mid, S.w, alphaC(Theme::text, 18));
-        int have = std::clamp((int)cap.count.load(), 0, (int)kick_ui::Capture::N);
+        // waveform: min/max per half millisecond, only up to what has been
+        // rendered so far (the buckets are 0.5 ms, count is in samples)
+        float mid = S.y + S.h * 0.5f, amp = S.h * 0.46f;
+        hline(d, S.x, (int)mid, S.w, alphaC(Theme::text, 22));
+        const int samplesPerBucket = std::max(1, (int)(SAMPLE_RATE * kick_ui::Capture::MS_PER_BUCKET / 1000.0f));
+        const int N = kick_ui::Capture::N;
+        tr.refreshKickPreview();
+        const int have = N; // the preview is always complete
         if (have > 1) {
             for (int i = 0; i < S.w; ++i) {
-                int a = (int)((long long)i * have / S.w);
-                int z = (int)((long long)(i + 1) * have / S.w);
-                if (z <= a) z = a + 1;
+                int a = (int)((long long)i * N / S.w);
+                if (a >= have) break;
+                int z = std::min(have, std::max(a + 1, (int)((long long)(i + 1) * N / S.w)));
                 float lo = 0, hi = 0;
-                for (int k = a; k < z; ++k) { lo = std::min(lo, cap.lo[k]); hi = std::max(hi, cap.hi[k]); }
+                for (int k = a; k < z; ++k) { lo = std::min(lo, tr.prevLo[k]); hi = std::max(hi, tr.prevHi[k]); }
                 if (hi - lo < 0.004f) { hi += 0.002f; lo -= 0.002f; }
                 int y0 = (int)(mid - std::clamp(hi, -1.0f, 1.0f) * amp);
                 int y1 = (int)(mid - std::clamp(lo, -1.0f, 1.0f) * amp);
                 if (y0 == y1) y1 = y0 + 1;
-                d.line({ S.x + i, y0 }, { S.x + i, y1 }, { alphaC(Theme::amber, 210) });
+                d.line({ S.x + i, y0 }, { S.x + i, y1 }, { alphaC(Theme::amber, 70) });
+                // brighter core so the shape reads as a solid wave
+                int c0 = (int)(mid - std::clamp(hi, -1.0f, 1.0f) * amp * 0.55f);
+                int c1 = (int)(mid - std::clamp(lo, -1.0f, 1.0f) * amp * 0.55f);
+                d.line({ S.x + i, c0 }, { S.x + i, std::max(c0 + 1, c1) }, { alphaC(Theme::amber, 190) });
+            }
+            // playhead while a hit is sounding on this track
+            if (tr.kickScopePos >= 0) {
+                int pos = std::clamp(tr.kickScopePos / samplesPerBucket, 0, N - 1);
+                vline(d, S.x + (int)((long long)pos * S.w / N), S.y, S.h + G.h + 10, alphaC(Theme::amber, 150));
             }
         } else {
-            hline(d, S.x, (int)mid, S.w, alphaC(Theme::amber, 140));
+            hline(d, S.x, (int)mid, S.w, alphaC(Theme::amber, 120));
         }
 
-        // amp shape over the waveform
+        // amp shape: faint mirrored outline over the waveform
         {
             int py = (int)mid;
             for (int i = 0; i <= 200; ++i) {
                 float ms = totalMs * i / 200.0f;
-                int y = (int)(mid - eng.ampAt(ms) * amp);
+                float av = std::clamp(eng.ampAt(ms), 0.0f, 1.0f) * amp;
                 int x = X(ms);
-                if (i) d.line({ X(totalMs * (i - 1) / 200.0f), py }, { x, y }, { alphaC(Theme::text, 45) });
+                int y = (int)(mid - av);
+                if (i) {
+                    int px = X(totalMs * (i - 1) / 200.0f);
+                    d.line({ px, py }, { x, y }, { alphaC(Theme::text, 55) });
+                    d.line({ px, (int)(2 * mid) - py }, { x, (int)(2 * mid) - y }, { alphaC(Theme::text, 25) });
+                }
                 py = y;
             }
         }
@@ -1859,9 +1949,8 @@ private:
             float n = std::log(std::max(hz, fLo) / fLo) / std::log(fHi / fLo);
             return G.y + (int)(G.h * (1.0f - std::clamp(n, 0.0f, 1.0f)));
         };
-        fill(d, G, alphaC(Theme::bg, 120));
         for (float hz : { 100.0f, 1000.0f, 10000.0f }) {
-            hline(d, G.x, FY(hz), G.w, alphaC(Theme::text, 14));
+            hline(d, G.x, FY(hz), G.w, alphaC(Theme::text, 16));
             text(d, hz >= 1000 ? (hz >= 10000 ? "10k" : "1k") : "100", G.x + G.w - 2, FY(hz) - 8, 8, Theme::faint);
         }
         {
@@ -1873,7 +1962,12 @@ private:
                 if (ms > decay) break;
                 float hz = base * std::pow(2.0f, eng.pitchOctAt(ms));
                 int x = X(ms), y = FY(hz);
-                if (i) d.line({ X(totalMs * (i - 1) / 240.0f), py }, { x, y }, { alphaC(Theme::text, 170) });
+                if (i) {
+                    int px = X(totalMs * (i - 1) / 240.0f);
+                    for (int xx = px; xx < x; ++xx) // soft fill down to the axis
+                        d.line({ xx, y }, { xx, G.y + G.h - 1 }, { alphaC(Theme::cyan, 22) });
+                    d.line({ px, py }, { x, y }, { alphaC(Theme::cyan, 230) });
+                }
                 py = y;
             }
         }
@@ -1891,18 +1985,18 @@ private:
         text(d, "HIT", r.x + 16, r.y + 8, 12, Theme::text, false, true);
         text(d, "out", r.x + 56, r.y + 10, 8, Theme::amber, false, true);
         text(d, "amp", r.x + 86, r.y + 10, 8, Theme::muted, false, true);
-        text(d, "pitch", r.x + 120, r.y + 10, 8, Theme::text, false, true);
-        text(d, "spectrogram 20 Hz .. 16 kHz", r.x + 166, r.y + 10, 8, Theme::faint);
+        text(d, "pitch", r.x + 120, r.y + 10, 8, Theme::cyan, false, true);
+        text(d, "pitch axis 20 Hz .. 16 kHz", r.x + 166, r.y + 10, 8, Theme::faint);
         char buf[64];
         float hz = Kick32v5::ROOT_HZ * std::pow(2.0f, (cap.note - 60) / 12.0f);
         snprintf(buf, sizeof(buf), "note %d  /  %.1f Hz  /  600 ms", cap.note, hz);
         textR(d, buf, r.x + r.w - 16, r.y + 10, 8, Theme::muted);
 
         // live analyzer
-        fill(d, A, alphaC(Theme::bg, 150));
+        rfill(d, A, 6, alphaC(Theme::bg, 150));
         rstroke(d, A, 6, Theme::cardLine);
-        drawSpectrum(d, { A.x + 4, A.y + 4, A.w - 8, A.h - 8 }, tr, Theme::cyan);
-        text(d, "LIVE SPECTRUM", A.x + 6, A.y + 4, 8, Theme::faint);
+        drawSpectrum(d, { A.x + 4, A.y + 16, A.w - 8, A.h - 20 }, tr, Theme::cyan);
+        text(d, "LIVE SPECTRUM", A.x + 8, A.y + 5, 8, Theme::faint);
     }
 
     void drawVisual(Draw& d)
@@ -2626,7 +2720,7 @@ private:
             }
             if (trackRowRect[i].contains(p)) {
                 selectedTrack = i;
-                masterView = false;
+                if (masterView.exchange(false)) fullRedraw = true;
                 chromeDirty = panelDirty = seqDirty = true;
                 return;
             }
