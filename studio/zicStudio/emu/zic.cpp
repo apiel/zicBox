@@ -1188,7 +1188,7 @@ private:
     struct SeqState { int scroll = 0; int edit = -1; int base = 30; }; // scroll: first visible step
     SeqState seqState[TRACK_COUNT];
     Box seqGridRect, seqGridRectDraw, seqScrollRect;
-    Box seqBtn16, seqBtn32, seqBtn64, seqPageBtn[2], seqHScrollRect, seqKickPadRect, seqKickLaneRect, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
+    Box seqBtn16, seqBtn32, seqBtn64, seqPageBtn[2], seqHScrollRect, seqKickPadRect, seqKickLaneRect, seqKickWaveRect, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
     Box stripRect[5];
     int seqRows = 4;
     float seqCellW = 10.0f;
@@ -2437,8 +2437,12 @@ private:
             int padH = std::clamp((int)(seqCellW * 1.8f), 36, 64);
             seqKickPadRect = { seqGridRectDraw.x, seqGridRectDraw.y + 22, seqGridRectDraw.w, padH };
             int laneTop = seqKickPadRect.y + padH + 26;
-            seqKickLaneRect = { seqGridRectDraw.x, laneTop, seqGridRectDraw.w,
-                std::max(40, std::min(200, seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10)) };
+            int free = seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10 - 28; // minus the WAVE label gap
+            int laneH = std::clamp(free * 40 / 100, 60, 150);
+            seqKickLaneRect = { seqGridRectDraw.x, laneTop, seqGridRectDraw.w, laneH };
+            int waveTop = laneTop + laneH + 28;
+            seqKickWaveRect = { seqGridRectDraw.x, waveTop, seqGridRectDraw.w,
+                std::max(30, seqGridRectDraw.y + seqGridRectDraw.h - waveTop - 8) };
             seqCellH = (float)padH;
             return;
         }
@@ -2690,6 +2694,34 @@ private:
                 int y0 = st.note > 0 ? mid - len : mid;
                 text(d, nb, bx + bw / 2, st.note > 0 ? y0 - 11 : y0 + len + 3, 8, Theme::muted, true);
             }
+        }
+
+        // decay lane: the amp envelope of every hit, cut off by the next hit, so a
+        // step that is short compared to the decay (or a long tail) is obvious
+        Box wv = seqKickWaveRect;
+        text(d, "DECAY", grid.x - 6, wv.y - 12, 8, Theme::faint, true, true);
+        fill(d, wv, alphaC(Theme::bg, 120));
+        int base = wv.y + wv.h - 2;
+        hline(d, wv.x, base, wv.w, alphaC(Theme::text, 30));
+        float eh = wv.h - 6.0f;
+        Kick32v5& eng = *tr.kick;
+        const float stepMs = 15000.0f / std::max(30.0f, transportBpm.load());
+        const int used = (int)(L * cellW);
+        for (int i = 0; i < L; ++i) {
+            if (!tr.kickSeq->steps[i].on) continue;
+            int next = i + 1; // the next hit cuts this one off
+            while (next < L && !tr.kickSeq->steps[next].on) ++next;
+            int x0 = (int)(i * cellW), x1 = std::min(used, (int)(next * cellW));
+            int py = base;
+            for (int x = x0; x < x1; ++x) {
+                float ms = (x - x0) / cellW * stepMs;
+                int y = base - (int)(std::clamp(eng.ampAt(ms), 0.0f, 1.0f) * eh);
+                d.line({ wv.x + x, base }, { wv.x + x, y }, { alphaC(tr.color, 70) });
+                if (x > x0) d.line({ wv.x + x - 1, py }, { wv.x + x, y }, { alphaC(tr.color, 230) });
+                py = y;
+            }
+            if (x1 < used) // a following hit cuts it off
+                d.line({ wv.x + x1, py }, { wv.x + x1, base }, { alphaC(tr.color, 230) });
         }
     }
 
