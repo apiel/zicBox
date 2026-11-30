@@ -64,6 +64,7 @@
 
 #include "Persist.h"
 
+#define ZIC_SEQ_STEPS 64
 #include "studio/zicStudioKick/emu/Sequencer.h"
 #include "studio/zicStudioKick/core/Kick32v5Panel.h"
 #include "studio/zicStudioAcid/emu/AcidSequencer.h"
@@ -902,6 +903,8 @@ public:
         chromeDirty = panelDirty = seqDirty = masterDirty = true;
     }
 
+    void setPatternLength(Track& tr, int len) { seqSetPatternLength(tr, len); }
+
     void invalidateAll()
     {
         fullRedraw = true;
@@ -1042,6 +1045,8 @@ public:
         synthDragStep = -1;
         synthDragLen = false;
         synthDragScroll = false;
+        seqHScrollDrag = false;
+        kickPitchDrag = false;
         synthDragTrack = -1;
     }
 
@@ -1055,7 +1060,7 @@ public:
         }
         if (layout.sidebar.contains(p) && engineMenuTrack < 0) chromeDirty = true;
         if (seqPainting) { seqPaint(p); return; }
-        if (synthDragStep >= 0 || synthDragScroll) { seqMoved(p, shift); return; }
+        if (synthDragStep >= 0 || synthDragScroll || seqHScrollDrag || kickPitchDrag) { seqMoved(p, shift); return; }
         if (dragKind == DragVolume && dragTrack >= 0 && dragTrack < TRACK_COUNT) {
             Box r = trackVolRect[dragTrack];
             tracks[dragTrack]->volume = std::clamp((p.x - r.x) / (float)std::max(1, r.w), 0.0f, 1.0f);
@@ -1180,17 +1185,17 @@ private:
     int hoverPot = -1;
 
     // sequencer state (page / selected step / lowest visible note)
-    struct SeqState { int page = 0; int edit = -1; int base = 30; };
+    struct SeqState { int scroll = 0; int edit = -1; int base = 30; }; // scroll: first visible step
     SeqState seqState[TRACK_COUNT];
     Box seqGridRect, seqGridRectDraw, seqScrollRect;
-    Box seqBtn16, seqBtn32, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
+    Box seqBtn16, seqBtn32, seqBtn64, seqPageBtn[2], seqHScrollRect, seqKickPadRect, seqKickLaneRect, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
     Box stripRect[5];
     int seqRows = 4;
     float seqCellW = 10.0f;
     float seqCellH = 10.0f;
     bool seqPainting = false, seqPaintOn = false;
     int synthDragStep = -1, synthDragTrack = -1;
-    bool synthDragLen = false, synthDragScroll = false;
+    bool synthDragLen = false, synthDragScroll = false, seqHScrollDrag = false, kickPitchDrag = false;
 
     // master view
     Box masterPanelVolRect, masterPanelMeterRect;
@@ -2407,34 +2412,69 @@ private:
     }
 
     // ------------------------------------------------------------ sequencer
+    // Sequencer view helpers. The pattern is 16, 32 or 64 steps long; up to 32
+    // steps are shown at once and a longer pattern scrolls horizontally.
+    int seqVisible(Track& tr) const { return tr.type == ENGINE_KICK ? Sequencer::STEPS : std::clamp(seqPatternLen(tr), 1, 32); }
+    int seqMaxScroll(Track& tr) const { return tr.type == ENGINE_KICK ? 0 : std::max(0, seqPatternLen(tr) - seqVisible(tr)); }
+    int seqStart(Track& tr) const { return std::clamp(seqState[tr.index].scroll, 0, seqMaxScroll(tr)); }
+    float seqMaxLen(Track& tr) const { return (float)std::max(1, seqPatternLen(tr)); }
+
     void seqComputeGeometry()
     {
         Track& tr = *tracks[selectedTrack.load()];
         Box s = layout.seq;
         seqGridRect = { s.x + 12, s.y + 62, s.w - 24, s.h - 70 };
+        seqHScrollRect = { 0, 0, 0, 0 };
         if (tr.type == ENGINE_KICK) {
-            seqGridRectDraw = seqGridRect;
-            seqRows = 4;
-            seqCellW = seqGridRect.w / 16.0f;
-            seqCellH = seqGridRect.h / 4.0f;
+            // no edit strip for the kick: the grid starts higher. All 64 steps
+            // are always visible: a row of pads and, below, the pitch lane.
+            seqGridRect = { s.x + 12, s.y + 34, s.w - 24, s.h - 42 };
+            int keyW = 34, rightPad = 12;
+            seqGridRectDraw = { seqGridRect.x + keyW, seqGridRect.y, seqGridRect.w - keyW - rightPad, seqGridRect.h };
             seqScrollRect = { 0, 0, 0, 0 };
-        } else {
-            int keyW = 34, scrollW = 8;
-            seqGridRectDraw = { seqGridRect.x + keyW, seqGridRect.y,
-                seqGridRect.w - keyW - scrollW - 4, seqGridRect.h };
-            seqScrollRect = { seqGridRect.x + seqGridRect.w - scrollW, seqGridRect.y, scrollW, seqGridRect.h };
-            seqRows = 25;
-            seqCellW = seqGridRectDraw.w / 16.0f;
-            seqCellH = seqGridRectDraw.h / 25.0f;
+            seqRows = 1;
+            seqCellW = seqGridRectDraw.w / (float)Sequencer::STEPS;
+            int padH = std::clamp((int)(seqCellW * 1.8f), 36, 64);
+            seqKickPadRect = { seqGridRectDraw.x, seqGridRectDraw.y + 22, seqGridRectDraw.w, padH };
+            int laneTop = seqKickPadRect.y + padH + 26;
+            seqKickLaneRect = { seqGridRectDraw.x, laneTop, seqGridRectDraw.w,
+                std::max(40, std::min(200, seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10)) };
+            seqCellH = (float)padH;
+            return;
         }
+        int V = seqVisible(tr);
+        int keyW = 34, scrollW = 8;
+        bool hs = seqMaxScroll(tr) > 0;
+        int gridH = seqGridRect.h - (hs ? 14 : 0);
+        seqGridRectDraw = { seqGridRect.x + keyW, seqGridRect.y, seqGridRect.w - keyW - scrollW - 4, gridH };
+        if (hs) seqHScrollRect = { seqGridRectDraw.x, seqGridRect.y + gridH + 5, seqGridRectDraw.w, 8 };
+        seqCellW = seqGridRectDraw.w / (float)V;
+        seqScrollRect = { seqGridRect.x + seqGridRect.w - scrollW, seqGridRect.y, scrollW, gridH };
+        seqRows = 25;
+        seqCellH = seqGridRectDraw.h / 25.0f;
+    }
+
+    void seqSetPatternLength(Track& tr, int len)
+    {
+        tr.kickSeq->patternLength = len;
+        tr.acidSeq->patternLength = len;
+        tr.fm4Seq->patternLength = len;
+        SeqState& st = seqState[tr.index];
+        st.scroll = std::clamp(st.scroll, 0, seqMaxScroll(tr));
+        if (st.edit >= len) st.edit = -1;
+        seqComputeGeometry();
+        seqDirty = true;
     }
 
     void seqToolbar()
     {
         Box s = layout.seq;
         int top = s.y + 8;
-        seqBtn16 = { s.x + 236, top, 30, 18 };
-        seqBtn32 = { s.x + 270, top, 30, 18 };
+        seqBtn16 = { s.x + 262, top, 30, 18 };
+        seqBtn32 = { s.x + 296, top, 30, 18 };
+        seqBtn64 = { s.x + 330, top, 30, 18 };
+        seqPageBtn[0] = { s.x + 376, top, 44, 18 };
+        seqPageBtn[1] = { s.x + 424, top, 44, 18 };
         seqClear = { s.x + s.w - 62, top, 50, 18 };
         seqTrPlus = { seqClear.x - 12 - 20, top, 20, 18 };
         seqTrBox = { seqTrPlus.x - 4 - 46, top, 46, 18 };
@@ -2456,8 +2496,7 @@ private:
         if (icoNote) icoNote({ s.x + 12, s.y + 4 }, { 12, 12 }, Theme::muted);
         text(d, "SEQUENCER", s.x + 28, s.y + 7, 8, Theme::text, false, true);
         char info[96];
-        int plen = (tr.type == ENGINE_KICK) ? Sequencer::STEPS
-                  : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
+        int plen = seqPatternLen(tr);
         snprintf(info, sizeof(info), "%s  -  %d steps  -  1/16", engineName(tr.type), plen);
         text(d, info, s.x + 104, s.y + 9, 8, Theme::muted);
 
@@ -2467,10 +2506,23 @@ private:
             rstroke(d, b, 6, Theme::cardLine);
             text(d, txt, b.x + b.w / 2, b.y + 4, 8, active ? Theme::bg : Theme::muted, true, true);
         };
-        if (tr.type != ENGINE_KICK) {
-            int page = seqState[tr.index].page;
-            tab(seqBtn16, "16", page == 0);
-            tab(seqBtn32, "32", page == 1);
+        tab(seqBtn16, "16", plen == 16);
+        tab(seqBtn32, "32", plen == 32);
+        tab(seqBtn64, "64", plen == 64);
+        if (seqMaxScroll(tr) > 0) {
+            // quick switch between the two halves (1-32 / 33-64 for a 64 step pattern)
+            int V = seqVisible(tr), ms = seqMaxScroll(tr), sc = seqStart(tr);
+            char l0[12], l1[12];
+            snprintf(l0, sizeof(l0), "1-%d", V);
+            snprintf(l1, sizeof(l1), "%d-%d", ms + 1, ms + V);
+            tab(seqPageBtn[0], l0, sc == 0);
+            tab(seqPageBtn[1], l1, sc == ms);
+            int cur = (tr.type == ENGINE_KICK) ? tr.kickSeq->current.load()
+                    : (tr.type == ENGINE_ACID ? tr.acidSeq->currentStep.load() : tr.fm4Seq->currentStep.load());
+            if (cur >= 0) {
+                Box pb = seqPageBtn[cur < ms + 1 && cur < V ? 0 : 1];
+                fill(d, { pb.x + 6, pb.y + pb.h + 1, pb.w - 12, 2 }, Theme::cyan);
+            }
         }
         rfill(d, seqClear, 6, Theme::card);
         rstroke(d, seqClear, 6, Theme::cardLine);
@@ -2493,8 +2545,8 @@ private:
         // selected-step edit strip
         static const char* stripNames[5] = { "NOTE", "LEN", "VEL", "SLIDE", "ACC" };
         int edit = seqState[tr.index].edit;
-        bool editOk = edit >= 0 && (tr.type == ENGINE_KICK ? edit < Sequencer::STEPS : edit < plen);
-        for (int i = 0; i < 5; ++i) {
+        bool editOk = edit >= 0 && edit < plen;
+        for (int i = 0; i < 5 && tr.type != ENGINE_KICK; ++i) {
             Box b = stripRect[i];
             bool hot = b.contains(mousePos);
             rfill(d, b, 6, hot ? Theme::track : Theme::cell);
@@ -2529,36 +2581,114 @@ private:
         else drawSynthGrid(d, tr);
     }
 
+    // call fn(step, note, length) for every note of a synth track
+    template <typename Fn>
+    static void forEachNote(Track& tr, int count, Fn&& fn)
+    {
+        auto run = [&](auto& steps) {
+            for (int i = 0; i < count; ++i)
+                if (steps[i].on) fn(i, (int)steps[i].note, steps[i].length);
+        };
+        if (tr.type == ENGINE_ACID) run(tr.acidSeq->steps);
+        else run(tr.fm4Seq->steps);
+    }
+
+    // Horizontal scrollbar under the grid (patterns longer than 32 steps). Like
+    // the overview ruler of a code editor: a mark wherever there is a note.
+    void drawHScroll(Draw& d, Track& tr)
+    {
+        Box h = seqHScrollRect;
+        if (h.w <= 0) return;
+        int L = seqPatternLen(tr), V = seqVisible(tr);
+        rfill(d, h, 4, Theme::cell);
+        rstroke(d, h, 4, Theme::cardLine);
+        int tw = std::max(24, (int)(h.w * (float)V / L));
+        int tx = h.x + (int)((h.w - tw) * (L > V ? seqStart(tr) / (float)(L - V) : 0.0f));
+        rfill(d, { tx, h.y, tw, h.h }, 4, alphaC(Theme::neon, 70));
+        rstroke(d, { tx, h.y, tw, h.h }, 4, alphaC(Theme::neon, 200));
+        forEachNote(tr, L, [&](int i, int, float len) {
+            int x0 = h.x + (int)((long long)h.w * i / L);
+            int x1 = h.x + (int)((long long)h.w * std::min((float)L, i + len) / L);
+            fill(d, { x0, h.y + 2, std::max(2, x1 - x0), h.h - 4 }, alphaC(tr.color, 230));
+        });
+        int cur = (tr.type == ENGINE_ACID) ? tr.acidSeq->currentStep.load() : tr.fm4Seq->currentStep.load();
+        if (cur >= 0) fill(d, { h.x + (int)((long long)h.w * cur / L), h.y, 2, h.h }, Theme::text);
+    }
+
+    // Kick: a row of 64 pads with a pitch lane below (semitone offset per
+    // step), in the same panel / beat-grid style as the piano roll.
     void drawKickGrid(Draw& d, Track& tr)
     {
-        int cw = (int)seqCellW;
-        int rh = (int)seqCellH;
+        fill(d, seqGridRect, Theme::panelBg);
+        Box grid = seqGridRectDraw;
+        const int V = Sequencer::STEPS;
+        int L = seqPatternLen(tr);
+        float cellW = seqCellW;
         int edit = seqState[tr.index].edit;
-        for (int row = 0; row < 4; ++row) {
-            for (int col = 0; col < 16; ++col) {
-                int i = row * 16 + col;
-                Box r { seqGridRectDraw.x + col * cw + 3, seqGridRectDraw.y + row * rh + 3, cw - 6, rh - 6 };
-                bool on = tr.kickSeq->steps[i].on;
-                rfill(d, r, 4, on ? tr.color : Theme::cell);
-                rstroke(d, r, 4, on ? tr.color : Theme::cardLine);
-                if (on) {
-                    int mx = r.x + r.w / 2, my = r.y + r.h / 2;
-                    fill(d, { mx - 7, my - 5, 3, 10 }, Theme::bg);
-                    fill(d, { mx - 1, my - 7, 3, 14 }, Theme::bg);
-                    fill(d, { mx + 5, my - 5, 3, 10 }, Theme::bg);
-                    int n = tr.kickSeq->steps[i].note;
-                    if (n != 0) {
-                        char nb[8];
-                        snprintf(nb, sizeof(nb), "%+d", n);
-                        text(d, nb, mx, my + 8, 8, Theme::bg, true);
-                    }
-                }
-                if (edit == i) rstroke(d, r, 4, Theme::text, 2);
-                if (row == 0 && col % 4 == 0) {
-                    char nb[8];
-                    snprintf(nb, sizeof(nb), "%d", col + 1);
-                    text(d, nb, r.x + 3, r.y + 2, 8, Theme::faint);
-                }
+        Box pads = seqKickPadRect, lane = seqKickLaneRect;
+
+        rfill(d, grid, 8, Theme::panelBg);
+        rstroke(d, grid, 8, Theme::cardLine);
+        for (int c = 4; c < V; c += 8) { // every second group of four steps is a little darker
+            int x = grid.x + (int)(c * cellW);
+            fill(d, { x, grid.y + 1, std::min((int)(4 * cellW), grid.x + grid.w - x), grid.h - 2 }, Theme::bg);
+        }
+        for (int c = 0; c <= V; ++c) {
+            int x = grid.x + (int)(c * cellW);
+            vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 16 == 0) ? 40 : (c % 4 == 0) ? 26 : 10));
+        }
+
+        text(d, "KICK", grid.x - 6, pads.y + pads.h / 2 - 4, 8, Theme::muted, true, true);
+        for (int i = 0; i < V; ++i) {
+            const Step& st = tr.kickSeq->steps[i];
+            bool inLoop = i < L;
+            Box r { grid.x + (int)(i * cellW) + 1, pads.y, std::max(3, (int)cellW - 2), pads.h };
+            if (st.on) rfill(d, r, 3, inLoop ? tr.color : alphaC(tr.color, 70));
+            else rfill(d, r, 3, alphaC(Theme::cell, inLoop ? 170 : 70));
+            if (st.on && inLoop) fill(d, { r.x + 1, r.y + 2, r.w - 2, 2 }, alphaC(Theme::text, 90));
+            if (edit == i) rstroke(d, r, 3, Theme::text, 2);
+            if (i % 4 == 0) {
+                char nb[8];
+                snprintf(nb, sizeof(nb), "%d", i + 1);
+                text(d, nb, r.x + 1, grid.y + 8, 8, (i % 16 == 0) ? Theme::muted : Theme::faint);
+            }
+        }
+        if (L < V) { // end of the loop
+            int x = grid.x + (int)(L * cellW);
+            vline(d, x, grid.y, grid.h, alphaC(Theme::neon, 160));
+        }
+
+        // pitch lane: bars up / down from the zero line; click or drag to set
+        text(d, "PITCH", grid.x - 6, lane.y - 12, 8, Theme::faint, true, true);
+        int mid = lane.y + lane.h / 2;
+        fill(d, lane, alphaC(Theme::bg, 120));
+        hline(d, lane.x, mid, lane.w, alphaC(Theme::text, 45));
+        for (int semi : { 12, -12 }) {
+            int y = mid - (int)(semi / 24.0f * (lane.h / 2 - 2));
+            hline(d, lane.x, y, lane.w, alphaC(Theme::text, 14));
+            char nb[8];
+            snprintf(nb, sizeof(nb), "%+d", semi);
+            text(d, nb, grid.x - 6, y - 4, 8, Theme::faint, true);
+        }
+        text(d, "0", grid.x - 6, mid - 4, 8, Theme::muted, true);
+        for (int i = 0; i < V; ++i) {
+            const Step& st = tr.kickSeq->steps[i];
+            if (!st.on) continue;
+            int bw = std::max(3, (int)cellW - 6);
+            int bx = grid.x + (int)(i * cellW) + ((int)cellW - bw) / 2;
+            int len = (int)(std::abs((int)st.note) / 24.0f * (lane.h / 2 - 2));
+            Color c = alphaC(tr.color, i < L ? 215 : 80);
+            if (st.note == 0) {
+                fill(d, { bx, mid - 1, bw, 3 }, c);
+            } else {
+                int y0 = st.note > 0 ? mid - len : mid;
+                rfill(d, { bx, y0, bw, std::max(2, len) }, 2, c);
+            }
+            if (st.note != 0 && (cellW >= 22 || edit == i)) {
+                char nb[8];
+                snprintf(nb, sizeof(nb), "%+d", st.note);
+                int y0 = st.note > 0 ? mid - len : mid;
+                text(d, nb, bx + bw / 2, st.note > 0 ? y0 - 11 : y0 + len + 3, 8, Theme::muted, true);
             }
         }
     }
@@ -2570,7 +2700,6 @@ private:
         Box grid = seqGridRectDraw;
         Box scroll = seqScrollRect;
         int base = seqState[tr.index].base;
-        int page = seqState[tr.index].page;
         int rows = seqRows;
         float cellH = seqCellH;
         float cellW = seqCellW;
@@ -2592,48 +2721,66 @@ private:
                     isC ? Theme::neon : (black ? Theme::faint : Theme::muted), true, isC);
             }
         }
-        for (int c = 0; c <= 16; ++c) {
+        const int V = seqVisible(tr);
+        for (int c = 0; c <= V; ++c) {
             int x = grid.x + (int)(c * cellW);
-            vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 4 == 0) ? 26 : 10));
+            vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 16 == 0) ? 40 : (c % 4 == 0) ? 26 : 10));
         }
 
-        int plen = (tr.type == ENGINE_ACID) ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength;
-        int startStep = page * 16;
+        int plen = seqPatternLen(tr);
+        int startStep = seqStart(tr);
         int edit = seqState[tr.index].edit;
+        // One note is drawn as a main segment [i, i+len) and, when it runs past
+        // the end of the pattern, a faded tail that restarts at step 0.
         auto drawSteps = [&](auto& steps, int count) {
+            auto seg = [&](const auto& s, int i, float c0, float c1, bool tail) {
+                float col0 = std::max(0.0f, c0 - startStep), col1 = std::min((float)V, c1 - startStep);
+                if (col1 <= col0) return;
+                int off = (int)s.note - base;
+                if (off < 0 || off >= rows) return;
+                int ny = grid.y + (int)((rows - 1 - off) * cellH) + 1;
+                int nx = grid.x + (int)(col0 * cellW) + 1;
+                int nw = std::max(4, (int)((col1 - col0) * cellW) - 2);
+                int nh = std::max(4, (int)cellH - 2);
+                if (nx + nw > grid.x + grid.w) nw = grid.x + grid.w - nx;
+                Color c = s.accent ? Theme::amber : (s.slide ? Theme::cyan : tr.color);
+                rfill(d, { nx, ny, nw, nh }, 2, alphaC(c, tail ? 45 : 80));
+                int vh = std::clamp((int)(nh * s.velocity), 2, nh);
+                if (!tail) fill(d, { nx, ny + nh - vh, nw, vh }, c);
+                else fill(d, { nx, ny + nh - vh, nw, vh }, alphaC(c, 110));
+                rstroke(d, { nx, ny, nw, nh }, 2, (edit == i) ? Theme::text : alphaC(c, tail ? 110 : 180));
+                if (tail && nw > 10) text(d, "<", nx + 5, ny + nh / 2 - 4, 8, Theme::bg, true, true);
+                if (!tail && s.slide && nw > 16) text(d, ">", nx + nw - 8, ny + nh / 2 - 4, 8, Theme::bg, true, true);
+                if (!tail && s.accent) fill(d, { nx + nw - 5, ny + 2, 3, 3 }, Color { 90, 40, 10, 255 });
+            };
             for (int i = 0; i < count; ++i) {
                 const auto& s = steps[i];
                 if (!s.on) continue;
-                float col = (float)(i - startStep);
-                if (col + s.length <= 0.0f || col >= 16.0f) continue;
-                int off = (int)s.note - base;
-                if (off < 0 || off >= rows) continue;
-                int ny = grid.y + (int)((rows - 1 - off) * cellH) + 1;
-                int nx = grid.x + (int)(col * cellW) + 1;
-                int nw = std::max(6, (int)(s.length * cellW) - 2);
-                int nh = std::max(4, (int)cellH - 2);
-                if (nx < grid.x) { nw -= grid.x - nx; nx = grid.x; }
-                if (nx + nw > grid.x + grid.w) nw = grid.x + grid.w - nx;
-                Color c = s.accent ? Theme::amber : (s.slide ? Theme::cyan : tr.color);
-                rfill(d, { nx, ny, nw, nh }, 2, alphaC(c, 80));
-                int vh = std::clamp((int)(nh * s.velocity), 2, nh);
-                fill(d, { nx, ny + nh - vh, nw, vh }, c);
-                rstroke(d, { nx, ny, nw, nh }, 2, (edit == i) ? Theme::text : alphaC(c, 180));
-                if (s.slide && nw > 16) text(d, ">", nx + nw - 8, ny + nh / 2 - 4, 8, Theme::bg, true, true);
-                if (s.accent) fill(d, { nx + nw - 5, ny + 2, 3, 3 }, Color { 90, 40, 10, 255 });
+                float end = (float)i + s.length;
+                seg(s, i, (float)i, std::min(end, (float)count), false);
+                if (end > (float)count) seg(s, i, 0.0f, std::min(end - (float)count, (float)i), true);
             }
         };
         if (tr.type == ENGINE_ACID) drawSteps(tr.acidSeq->steps, plen);
         else drawSteps(tr.fm4Seq->steps, plen);
 
-        // scrollbar
+        drawHScroll(d, tr);
+        // vertical scrollbar over the whole note range, with a mark per note
         rfill(d, scroll, 4, Theme::cell);
         rstroke(d, scroll, 4, Theme::cardLine);
         int total = 128, view = rows;
         int scrollable = std::max(1, total - view);
         float th = std::max(18.0f, scroll.h * view / (float)total);
         float tp = std::clamp((127 - view - base) / (float)scrollable, 0.0f, 1.0f);
-        rfill(d, { scroll.x, scroll.y + (int)(tp * (scroll.h - th)), scroll.w, (int)th }, 4, Theme::neon);
+        int thumbY = scroll.y + (int)(tp * (scroll.h - th));
+        rfill(d, { scroll.x, thumbY, scroll.w, (int)th }, 4, alphaC(Theme::neon, 70));
+        rstroke(d, { scroll.x, thumbY, scroll.w, (int)th }, 4, alphaC(Theme::neon, 200));
+        forEachNote(tr, plen, [&](int, int note, float) {
+            float bn = note - view / 2.0f; // the thumb position that centres this note
+            float t = std::clamp((127 - view - bn) / (float)scrollable, 0.0f, 1.0f);
+            int y = scroll.y + (int)(t * (scroll.h - th) + th * 0.5f);
+            fill(d, { scroll.x + 1, y - 1, scroll.w - 2, 2 }, alphaC(tr.color, 240));
+        });
     }
 
     void drawSeqOverlay(Draw& d)
@@ -2641,16 +2788,15 @@ private:
         Track& tr = *tracks[selectedTrack.load()];
         if (tr.type == ENGINE_KICK) {
             int cur = tr.kickSeq->current.load();
-            if (cur < 0) return;
-            int row = cur / 16, col = cur % 16;
-            if (row < 0 || row > 3) return;
-            int cw = (int)seqCellW, rh = (int)seqCellH;
-            Box r { seqGridRectDraw.x + col * cw + 3, seqGridRectDraw.y + row * rh + 3, cw - 6, rh - 6 };
-            rstroke(d, r, 4, Theme::neon, 2);
+            if (cur < 0 || cur >= Sequencer::STEPS) return;
+            int x = seqGridRectDraw.x + (int)(cur * seqCellW);
+            fill(d, { x, seqGridRectDraw.y, std::max(2, (int)seqCellW), seqGridRectDraw.h }, alphaC(Theme::neon, 22));
+            vline(d, x, seqGridRectDraw.y, seqGridRectDraw.h, alphaC(Theme::neon, 170));
         } else {
             int cur = (tr.type == ENGINE_ACID) ? tr.acidSeq->currentStep.load() : tr.fm4Seq->currentStep.load();
-            int col = cur - seqState[tr.index].page * 16;
-            if (col < 0 || col >= 16) return;
+            int V = seqVisible(tr);
+            int col = cur - seqStart(tr);
+            if (cur < 0 || col < 0 || col >= V) return;
             int x = seqGridRectDraw.x + (int)(col * seqCellW);
             int cw = (int)seqCellW;
             fill(d, { x, seqGridRectDraw.y, cw, seqGridRectDraw.h }, alphaC(Theme::neon, 22));
@@ -2892,42 +3038,61 @@ private:
 
     int seqPatternLen(Track& tr) const
     {
-        return tr.type == ENGINE_KICK ? Sequencer::STEPS
-                                      : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
+        int len = tr.type == ENGINE_KICK ? tr.kickSeq->patternLength
+                                         : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
+        return std::clamp(len, 1, 64);
     }
 
     int seqStepAt(Point p, int& noteOut) const
     {
-        if (!seqGridRectDraw.contains(p)) return -1;
-        int col = std::clamp((int)((p.x - seqGridRectDraw.x) / seqCellW), 0, 15);
-        if (tracks[selectedTrack.load()]->type == ENGINE_KICK) {
-            int row = std::clamp((int)((p.y - seqGridRectDraw.y) / seqCellH), 0, 3);
+        Track& tr = *tracks[selectedTrack.load()];
+        int V = seqVisible(tr), L = seqPatternLen(tr);
+        if (tr.type == ENGINE_KICK) {
+            if (!seqKickPadRect.contains(p)) return -1;
             noteOut = 0;
-            return row * 16 + col;
+            int i = std::clamp((int)((p.x - seqGridRectDraw.x) / seqCellW), 0, V - 1);
+            return i < L ? i : -1;
         }
+        if (!seqGridRectDraw.contains(p)) return -1;
+        int col = std::clamp((int)((p.x - seqGridRectDraw.x) / seqCellW), 0, V - 1);
         int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
-        noteOut = std::clamp(seqState[selectedTrack.load()].base + fromBottom, 0, 127);
-        return seqState[selectedTrack.load()].page * 16 + col;
+        noteOut = std::clamp(seqState[tr.index].base + fromBottom, 0, 127);
+        int i = seqStart(tr) + col;
+        return i < L ? i : -1;
     }
 
-    // find a note rectangle under the cursor (synth piano roll)
+    // kick pitch lane: step under x, semitone offset under y
+    bool kickLaneAt(Point p, int& step, int& semi, bool anywhere = false) const
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        if (!anywhere && !seqKickLaneRect.contains(p)) return false;
+        step = std::clamp((int)((p.x - seqGridRectDraw.x) / seqCellW), 0, Sequencer::STEPS - 1);
+        if (step >= seqPatternLen(tr)) return false;
+        float half = seqKickLaneRect.h / 2.0f - 2.0f;
+        float mid = seqKickLaneRect.y + seqKickLaneRect.h / 2.0f;
+        semi = std::clamp((int)std::lround((mid - p.y) / half * 24.0f), -24, 24);
+        return true;
+    }
+
+    // find a note rectangle under the cursor (synth piano roll), including the
+    // wrapped tail of a note that runs past the end of the pattern
     bool synthNoteUnder(Point p, int& found) const
     {
         if (!seqGridRectDraw.contains(p)) return false;
         Track& tr = *tracks[selectedTrack.load()];
         const SeqState& st = seqState[tr.index];
+        int V = seqVisible(tr), L = seqPatternLen(tr);
         int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
         int note = std::clamp(st.base + fromBottom, 0, 127);
-        float clickCol = (p.x - seqGridRectDraw.x) / seqCellW;
-        int plen = seqPatternLen(tr);
-        for (int i = 0; i < plen; ++i) {
-            if (i / 16 != st.page) continue;
+        float clickStep = seqStart(tr) + (p.x - seqGridRectDraw.x) / seqCellW;
+        for (int i = 0; i < L; ++i) {
             bool hit = false;
             auto test = [&](const auto& steps) {
                 const auto& s = steps[i];
                 if (!s.on || s.note != note) return;
-                float s0 = (float)(i - st.page * 16);
-                if (clickCol >= s0 && clickCol < s0 + s.length) hit = true;
+                float end = (float)i + s.length;
+                if (clickStep >= (float)i && clickStep < std::min(end, (float)L)) hit = true;
+                else if (end > (float)L && clickStep < std::min(end - (float)L, (float)i)) hit = true;
             };
             if (tr.type == ENGINE_ACID) test(tr.acidSeq->steps); else test(tr.fm4Seq->steps);
             if (hit) { found = i; return true; }
@@ -2940,9 +3105,13 @@ private:
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
 
-        if (tr.type != ENGINE_KICK) {
-            if (seqBtn16.contains(p)) { st.page = 0; tr.acidSeq->patternLength = 16; tr.fm4Seq->patternLength = 16; seqDirty = true; return; }
-            if (seqBtn32.contains(p)) { st.page = 1; tr.acidSeq->patternLength = 32; tr.fm4Seq->patternLength = 32; seqDirty = true; return; }
+        if (seqBtn16.contains(p)) { seqSetPatternLength(tr, 16); return; }
+        if (seqBtn32.contains(p)) { seqSetPatternLength(tr, 32); return; }
+        if (seqBtn64.contains(p)) { seqSetPatternLength(tr, 64); return; }
+        if (seqMaxScroll(tr) > 0) {
+            if (seqPageBtn[0].contains(p)) { st.scroll = 0; seqDirty = true; return; }
+            if (seqPageBtn[1].contains(p)) { st.scroll = seqMaxScroll(tr); seqDirty = true; return; }
+            if (seqHScrollRect.contains(p)) { seqHScrollDrag = true; seqMoved(p, false); return; }
         }
         if (seqClear.contains(p)) {
             if (tr.type == ENGINE_KICK) { for (auto& s : tr.kickSeq->steps) s.on = false; }
@@ -2963,7 +3132,7 @@ private:
 
         // ---- edit strip: each click steps the selected value (shift reverses)
         int edit = st.edit;
-        bool editOk = edit >= 0 && edit < seqPatternLen(tr);
+        bool editOk = edit >= 0 && edit < seqPatternLen(tr) && tr.type != ENGINE_KICK;
         if (editOk) {
             float d = shift ? -1.0f : 1.0f;
             for (int i = 0; i < 5; ++i) {
@@ -2978,7 +3147,7 @@ private:
                 }
                 auto editStep = [&](auto& s) {
                     if (i == 0) { s.note = (uint8_t)std::clamp((int)s.note + (int)d, 0, 127); auditionNote.store(s.note); }
-                    else if (i == 1) s.length = std::clamp(s.length + d * 0.25f, 0.1f, 8.0f);
+                    else if (i == 1) s.length = std::clamp(s.length + d * 0.25f, 0.1f, seqMaxLen(tr));
                     else if (i == 2) s.velocity = std::clamp(s.velocity + d * 0.1f, 0.0f, 1.0f);
                     else if (i == 3) s.slide = !s.slide;
                     else s.accent = !s.accent;
@@ -2991,6 +3160,18 @@ private:
         }
 
         if (seqScrollRect.contains(p)) { synthDragScroll = true; synthDragTrack = tr.index; return; }
+
+        if (tr.type == ENGINE_KICK) {
+            int ls = 0, lsemi = 0;
+            if (kickLaneAt(p, ls, lsemi)) {
+                auto& k = tr.kickSeq->steps[ls];
+                if (button == sf::Mouse::Button::Right) { k.note = 0; }
+                else { k.on = true; k.note = (int8_t)lsemi; kickPitchDrag = true; }
+                st.edit = ls;
+                seqDirty = true;
+                return;
+            }
+        }
 
         int noteOut = 0;
         int step = seqStepAt(p, noteOut);
@@ -3029,13 +3210,13 @@ private:
                 st.edit = found;
                 synthDragStep = found;
                 synthDragTrack = tr.index;
-                float rightX = seqGridRectDraw.x + (found % 16 + s.length) * seqCellW;
-                synthDragLen = std::fabs(p.x - rightX) < 12.0f;
+                float rightX = seqGridRectDraw.x + (found - seqStart(tr) + s.length) * seqCellW;
+                synthDragLen = std::fabs(p.x - rightX) < 12.0f && found + s.length <= seqPatternLen(tr);
                 if (!synthDragLen) auditionNote.store(s.note);
             });
             if (toggled) { seqDirty = true; return; }
         } else {
-            int idx = st.page * 16 + (int)((p.x - seqGridRectDraw.x) / seqCellW);
+            int idx = seqStart(tr) + (int)((p.x - seqGridRectDraw.x) / seqCellW);
             if (idx >= 0 && idx < seqPatternLen(tr)) {
                 withStep(tr, idx, [&](auto& s) {
                     s.on = true;
@@ -3080,6 +3261,20 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
+        if (seqHScrollDrag) {
+            int L = seqPatternLen(tr), V = seqVisible(tr);
+            int tw = std::max(24, (int)(seqHScrollRect.w * (float)V / L));
+            float t = std::clamp((p.x - seqHScrollRect.x - tw / 2) / (float)std::max(1, seqHScrollRect.w - tw), 0.0f, 1.0f);
+            st.scroll = (int)std::lround(t * seqMaxScroll(tr));
+            seqDirty = true;
+            return;
+        }
+        if (kickPitchDrag) {
+            int ls = 0, lsemi = 0;
+            if (kickLaneAt(p, ls, lsemi, true)) tr.kickSeq->steps[ls].note = (int8_t)lsemi;
+            seqDirty = true;
+            return;
+        }
         if (synthDragScroll) {
             float t = std::clamp((p.y - seqScrollRect.y) / (float)std::max(1, seqScrollRect.h), 0.0f, 1.0f);
             st.base = std::clamp(127 - 25 - (int)(t * (128 - 25)), 0, 127 - 25);
@@ -3089,8 +3284,8 @@ private:
         if (synthDragTrack >= 0 && synthDragStep >= 0 && synthDragStep < seqPatternLen(*tracks[synthDragTrack])) {
             withStep(tr, synthDragStep, [&](auto& s) {
                 if (synthDragLen) {
-                    float leftX = seqGridRectDraw.x + (synthDragStep % 16) * seqCellW;
-                    s.length = std::clamp((p.x - leftX) / seqCellW, 0.2f, 8.0f);
+                    float leftX = seqGridRectDraw.x + (synthDragStep - seqStart(tr)) * seqCellW;
+                    s.length = std::clamp((p.x - leftX) / seqCellW, 0.2f, seqMaxLen(tr));
                 } else {
                     int fromBottom = (int)((seqGridRectDraw.y + seqGridRectDraw.h - p.y) / seqCellH);
                     int note = std::clamp(st.base + fromBottom, 0, 127);
@@ -3117,7 +3312,7 @@ private:
             return;
         }
 
-        bool editOk = st.edit >= 0 && st.edit < seqPatternLen(tr);
+        bool editOk = st.edit >= 0 && st.edit < seqPatternLen(tr) && tr.type != ENGINE_KICK;
         if (editOk) {
             for (int i = 0; i < 5; ++i) {
                 if (!stripRect[i].contains(p)) continue;
@@ -3131,7 +3326,7 @@ private:
                 }
                 auto wheelStep = [&](auto& s) {
                     if (i == 0) { s.note = (uint8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), 0, 127); auditionNote.store(s.note); }
-                    else if (i == 1) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f);
+                    else if (i == 1) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, seqMaxLen(tr));
                     else if (i == 2) s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f);
                     else if (i == 3) s.slide = !s.slide;
                     else s.accent = !s.accent;
@@ -3146,13 +3341,18 @@ private:
         if (tr.type == ENGINE_KICK) {
             int noteOut = 0;
             int step = seqStepAt(p, noteOut);
-            if (step < 0) return;
+            if (step < 0) { int semi = 0; if (!kickLaneAt(p, step, semi)) return; }
             auto& s = tr.kickSeq->steps[step];
             s.note = (int8_t)std::clamp((int)s.note + dir * (shift ? 12 : 1), -24, 24);
             seqDirty = true;
             return;
         }
 
+        if (seqHScrollRect.contains(p)) {
+            st.scroll = std::clamp(st.scroll - dir * (shift ? 8 : 2), 0, seqMaxScroll(tr));
+            seqDirty = true;
+            return;
+        }
         if (seqScrollRect.contains(p)) {
             st.base = std::clamp(st.base + dir * (shift ? 12 : 1), 0, 127 - 25);
             seqDirty = true;
@@ -3164,7 +3364,7 @@ private:
             st.edit = found;
             withStep(tr, found, [&](auto& s) {
                 if (alt) s.slide = !s.slide;
-                else if (shift) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, 8.0f);
+                else if (shift) s.length = std::clamp(s.length + dir * 0.1f, 0.1f, seqMaxLen(tr));
                 else s.velocity = std::clamp(s.velocity + dir * 0.05f, 0.05f, 1.0f);
             });
             seqDirty = true;
@@ -3180,9 +3380,7 @@ private:
         SeqState& st = seqState[tr.index];
         if (tr.type == ENGINE_KICK) return;
         if (k == sf::Keyboard::Key::Tab) {
-            st.page = 1 - st.page;
-            tr.acidSeq->patternLength = (st.page + 1) * 16;
-            tr.fm4Seq->patternLength = (st.page + 1) * 16;
+            st.scroll = (st.scroll == 0) ? seqMaxScroll(tr) : 0;
             seqDirty = true;
             return;
         }
@@ -3190,8 +3388,8 @@ private:
         withStep(tr, st.edit, [&](auto& s) {
             if (k == sf::Keyboard::Key::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
             else if (k == sf::Keyboard::Key::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }
-            else if (k == sf::Keyboard::Key::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, 8.0f);
-            else if (k == sf::Keyboard::Key::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, 8.0f);
+            else if (k == sf::Keyboard::Key::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, seqMaxLen(tr));
+            else if (k == sf::Keyboard::Key::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, seqMaxLen(tr));
         });
         seqDirty = true;
     }
@@ -3416,6 +3614,8 @@ static std::string serializeProject()
             o << " " << (s.on ? 1 : 0) << ":" << (int)s.note;
         o << "\n";
 
+        o << "seqKickLen " << i << " " << t.kickSeq->patternLength << "\n";
+
         o << "seqAcid " << i << " " << t.acidSeq->patternLength << " " << t.acidSeq->transpose;
         for (auto& s : t.acidSeq->steps)
             o << " " << (s.on ? 1 : 0) << ":" << (int)s.note << ":" << s.velocity << ":"
@@ -3561,6 +3761,10 @@ static void loadProject(const std::string& file)
                 if (!(l >> tok)) break;
                 parseStep(tok, s);
             }
+        } else if (key == "seqKickLen") {
+            int i, len = 64;
+            if (!(l >> i >> len) || i < 0 || i >= TRACK_COUNT) continue;
+            tracks[i]->kickSeq->patternLength = std::clamp(len, 1, Sequencer::STEPS);
         } else if (key == "seqAcid") {
             int i, len = 16, trans = 0;
             if (!(l >> i >> len >> trans) || i < 0 || i >= TRACK_COUNT) continue;
@@ -3579,7 +3783,7 @@ static void loadProject(const std::string& file)
                     st.velocity = std::clamp(vel, 0.0f, 1.0f);
                     st.accent = accent != 0;
                     st.slide = slide != 0;
-                    st.length = std::clamp(length, 0.1f, 8.0f);
+                    st.length = std::clamp(length, 0.1f, 64.0f);
                 }
             }
         } else if (key == "seqFm4") {
@@ -3600,7 +3804,7 @@ static void loadProject(const std::string& file)
                     st.velocity = std::clamp(vel, 0.0f, 1.0f);
                     st.accent = accent != 0;
                     st.slide = slide != 0;
-                    st.length = std::clamp(length, 0.1f, 8.0f);
+                    st.length = std::clamp(length, 0.1f, 64.0f);
                 }
             }
         }
@@ -3746,6 +3950,8 @@ int main()
     }
     if (const char* fa = std::getenv("ZIC_FM_ALG")) // screenshots: pick the Fm4 algorithm (1..8)
         for (auto& tp : tracks) tp->fm4->alg.set((float)(std::clamp(atoi(fa), 1, 8) - 1));
+    if (const char* sl = std::getenv("ZIC_SEQ_LEN")) // screenshots: pattern length 16 / 32 / 64
+        for (auto& tp : tracks) ui.setPatternLength(*tp, std::clamp(atoi(sl), 1, 64));
     if (std::getenv("ZIC_PLAY")) transportPlaying = true;
     if (std::getenv("ZIC_MASTER")) { masterView = true; ui.invalidateAll(); }
 

@@ -25,7 +25,10 @@ struct Fm4Step {
 
 class Fm4Sequencer {
 public:
-    static constexpr int STEPS = 32;        // 32-step sequence
+    #ifndef ZIC_SEQ_STEPS
+#define ZIC_SEQ_STEPS 32
+#endif
+    static constexpr int STEPS = ZIC_SEQ_STEPS; // steps stored (the studio asks for 64)
     static constexpr int MIN_NOTE = 24;     // C1
     static constexpr int MAX_NOTE = 84;     // C6
 

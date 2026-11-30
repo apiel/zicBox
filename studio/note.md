@@ -8,7 +8,7 @@ for whatever reason a note cannot be longer than 8 steps, i want a note to be ab
 
 
 in studio/zicStudio
-the ui is ok but i am sure we could improve it somehow
+the whole ui is ok but i am sure we could improve it
 
 
 

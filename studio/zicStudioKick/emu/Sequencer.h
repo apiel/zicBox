@@ -5,6 +5,7 @@
  * 64 steps of 1/16, each step is on/off + a semitone offset relative to the root note.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@ public:
     static constexpr int STEPS = 64;
 
     Step steps[STEPS];
+    int patternLength = STEPS; // 16 / 32 / 64: the loop length
     float bpm = 180.0f;
     int transpose = 0; // semitones added to every step: the "tune" of the module
     bool playing = false;
@@ -68,7 +70,7 @@ public:
         bool fire = false;
         if (counter <= 0.0f) {
             counter += sampleRate * 60.0f / bpm * 0.25f;
-            index = (index + 1) % STEPS;
+            index = (index + 1) % std::clamp(patternLength, 1, STEPS);
             current = index;
             if (steps[index].on) {
                 note = steps[index].note;
