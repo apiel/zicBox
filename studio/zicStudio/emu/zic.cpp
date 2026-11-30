@@ -39,6 +39,14 @@
 
 #include <SFML/Graphics.hpp>
 
+// Builds against both SFML 2.x and SFML 3.x.
+#if SFML_VERSION_MAJOR >= 3
+#define ZIC_SFML3 1
+#define ZIC_KEY_ENTER sf::Keyboard::Key::Enter
+#else
+#define ZIC_KEY_ENTER sf::Keyboard::Key::Return
+#endif
+
 // Software framebuffer size. The draw library renders into this CPU buffer and
 // we upload it as a single texture per frame, so no OpenGL draw calls are made
 // for the UI. Width and height are separate so ultrawide/4K windows fit;
@@ -1014,21 +1022,21 @@ public:
     void key(sf::Keyboard::Key k)
     {
         if (systemModalOpen) {
-            if (k == sf::Keyboard::Escape) closeMonitor();
+            if (k == sf::Keyboard::Key::Escape) closeMonitor();
             return;
         }
-        if (k == sf::Keyboard::Space || k == sf::Keyboard::P || k == sf::Keyboard::Return) {
+        if (k == sf::Keyboard::Key::Space || k == sf::Keyboard::Key::P || k == ZIC_KEY_ENTER) {
             transportPlaying = !transportPlaying.load();
             chromeDirty = true;
             return;
         }
-        if (k >= sf::Keyboard::Num1 && k <= sf::Keyboard::Num8) {
-            selectedTrack = (int)k - (int)sf::Keyboard::Num1;
+        if (k >= sf::Keyboard::Key::Num1 && k <= sf::Keyboard::Key::Num8) {
+            selectedTrack = (int)k - (int)sf::Keyboard::Key::Num1;
             masterView = false;
             chromeDirty = panelDirty = seqDirty = true;
             return;
         }
-        if (k == sf::Keyboard::M) {
+        if (k == sf::Keyboard::Key::M) {
             masterView = !masterView.load();
             fullRedraw = true;
             return;
@@ -2168,7 +2176,7 @@ private:
         int pot = knobAt(p);
         if (pot < 0) return;
         Track& tr = *tracks[selectedTrack.load()];
-        if (button == sf::Mouse::Right) {
+        if (button == sf::Mouse::Button::Right) {
             resetPanelPot(tr, pot);
             panelDirty = true;
             return;
@@ -2790,14 +2798,14 @@ private:
         if (tr.type == ENGINE_KICK) {
             st.edit = step;
             auto& s = tr.kickSeq->steps[step];
-            if (button == sf::Mouse::Right) { s.on = false; s.note = 0; seqPainting = false; }
+            if (button == sf::Mouse::Button::Right) { s.on = false; s.note = 0; seqPainting = false; }
             else { s.on = !s.on; seqPaintOn = s.on; seqPainting = true; }
             seqDirty = true;
             return;
         }
 
         // synth piano roll
-        if (button == sf::Mouse::Right) {
+        if (button == sf::Mouse::Button::Right) {
             int found = 0;
             if (synthNoteUnder(p, found)) {
                 auto del = [&](auto& steps) {
@@ -2897,7 +2905,7 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
-        bool alt = sf::Keyboard::isKeyPressed(sf::Keyboard::LAlt) || sf::Keyboard::isKeyPressed(sf::Keyboard::RAlt);
+        bool alt = sf::Keyboard::isKeyPressed(sf::Keyboard::Key::LAlt) || sf::Keyboard::isKeyPressed(sf::Keyboard::Key::RAlt);
         int dir = delta > 0 ? 1 : -1;
 
         if (seqTrMinus.contains(p) || seqTrBox.contains(p) || seqTrPlus.contains(p)) {
@@ -2970,7 +2978,7 @@ private:
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
         if (tr.type == ENGINE_KICK) return;
-        if (k == sf::Keyboard::Tab) {
+        if (k == sf::Keyboard::Key::Tab) {
             st.page = 1 - st.page;
             tr.acidSeq->patternLength = (st.page + 1) * 16;
             tr.fm4Seq->patternLength = (st.page + 1) * 16;
@@ -2979,10 +2987,10 @@ private:
         }
         if (st.edit < 0 || st.edit >= seqPatternLen(tr)) return;
         withStep(tr, st.edit, [&](auto& s) {
-            if (k == sf::Keyboard::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
-            else if (k == sf::Keyboard::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }
-            else if (k == sf::Keyboard::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, 8.0f);
-            else if (k == sf::Keyboard::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, 8.0f);
+            if (k == sf::Keyboard::Key::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
+            else if (k == sf::Keyboard::Key::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }
+            else if (k == sf::Keyboard::Key::Left) s.length = std::clamp(s.length - 0.1f, 0.1f, 8.0f);
+            else if (k == sf::Keyboard::Key::Right) s.length = std::clamp(s.length + 0.1f, 0.1f, 8.0f);
         });
         seqDirty = true;
     }
@@ -3440,7 +3448,12 @@ int main()
 
     auto desktop = sf::VideoMode::getDesktopMode();
     bool forceNarrow = std::getenv("ZIC_NARROW") != nullptr;
-    bool wide = desktop.width / (float)desktop.height >= 1.4f;
+#ifdef ZIC_SFML3
+    const unsigned desktopW = desktop.size.x, desktopH = desktop.size.y;
+#else
+    const unsigned desktopW = desktop.width, desktopH = desktop.height;
+#endif
+    bool wide = desktopW / (float)desktopH >= 1.4f;
     if (!screenshot && winW > 0 && winH > 0) wide = winW / (float)winH >= 1.4f;
     if (forceNarrow) wide = false;
 
@@ -3449,11 +3462,11 @@ int main()
         winWidth = forceNarrow ? 1320 : 1920;
         winHeight = forceNarrow ? 1650 : 1080;
     } else if (winW >= 640 && winH >= 480) {
-        winWidth = std::min((unsigned)winW, (unsigned)desktop.width);
-        winHeight = std::min((unsigned)winH, (unsigned)desktop.height);
+        winWidth = std::min((unsigned)winW, desktopW);
+        winHeight = std::min((unsigned)winH, desktopH);
     } else {
-        winWidth = std::min((unsigned)desktop.width, 1920u);
-        winHeight = std::min((unsigned)desktop.height - 60u, 1200u);
+        winWidth = std::min(desktopW, 1920u);
+        winHeight = std::min(desktopH - 60u, 1200u);
     }
     winWidth = std::min(winWidth, (unsigned)ZIC_SCREEN_BUFFER_W);
     winHeight = std::min(winHeight, (unsigned)ZIC_SCREEN_BUFFER_H);
@@ -3472,9 +3485,17 @@ int main()
     d.setScreenSize({ (int)winWidth, (int)winHeight });
 
     sf::ContextSettings ctx;
+#ifdef ZIC_SFML3
+    ctx.antiAliasingLevel = 0;
+#else
     ctx.antialiasingLevel = 0;
+#endif
     unsigned long style = screenshot ? sf::Style::None : sf::Style::Default;
+#ifdef ZIC_SFML3
+    sf::RenderWindow window(sf::VideoMode({ winWidth, winHeight }), "zicStudio", style, sf::State::Windowed, ctx);
+#else
     sf::RenderWindow window(sf::VideoMode(winWidth, winHeight), "zicStudio", style, ctx);
+#endif
     window.setKeyRepeatEnabled(false);
     if (!screenshot && winX != -1 && winY != -1)
         window.setPosition({ winX, winY });
@@ -3485,18 +3506,30 @@ int main()
     // the draw buffer are SCREEN_BUFFER_COLS wide, so copy the visible part
     // into a tight staging buffer and upload it in one call.
     sf::Texture tex;
+#ifdef ZIC_SFML3
+    sf::Sprite sprite(tex);
+#else
     sf::Sprite sprite;
-    std::vector<sf::Uint8> stage;
+#endif
+    std::vector<std::uint8_t> stage;
     auto resizeTarget = [&](unsigned w, unsigned h) {
         w = std::min(w, (unsigned)ZIC_SCREEN_BUFFER_W);
         h = std::min(h, (unsigned)ZIC_SCREEN_BUFFER_H);
         d.setScreenSize({ (int)w, (int)h });
         ui.relayout((int)w, (int)h);
+#ifdef ZIC_SFML3
+        (void)tex.resize({ w, h });
+#else
         tex.create(w, h);
-        sprite.setTexture(tex);
+#endif
+        sprite.setTexture(tex, true);
         sprite.setPosition({ 0, 0 });
         stage.resize((size_t)w * h * 4);
+#ifdef ZIC_SFML3
+        sf::View view(sf::FloatRect({ 0.f, 0.f }, { (float)w, (float)h }));
+#else
         sf::View view(sf::FloatRect(0, 0, (float)w, (float)h));
+#endif
         window.setView(view);
     };
     resizeTarget(winWidth, winHeight);
@@ -3528,12 +3561,44 @@ int main()
 
     while (window.isOpen()) {
         window.setFramerateLimit(transportPlaying.load() ? 30 : 10);
+        auto shiftDown = [] {
+            return sf::Keyboard::isKeyPressed(sf::Keyboard::Key::LShift) || sf::Keyboard::isKeyPressed(sf::Keyboard::Key::RShift);
+        };
+        auto onClose = [&] { if (!screenshot || shotDone) window.close(); };
+        auto onKey = [&](sf::Keyboard::Key code) {
+            if (code == sf::Keyboard::Key::Escape) {
+                if (ui.monitorOpen()) ui.closeMonitor();
+                else window.close();
+            } else if (!screenshot) {
+                ui.key(code);
+            }
+        };
+#ifdef ZIC_SFML3
+        while (const std::optional<sf::Event> e = window.pollEvent()) {
+            bool shift = shiftDown();
+            if (e->is<sf::Event::Closed>()) {
+                onClose();
+            } else if (const auto* r = e->getIf<sf::Event::Resized>()) {
+                resizeTarget(r->size.x, r->size.y);
+            } else if (const auto* m = e->getIf<sf::Event::MouseButtonPressed>()) {
+                if (!screenshot) ui.mousePressed({ m->position.x, m->position.y }, m->button, shift);
+            } else if (e->is<sf::Event::MouseButtonReleased>()) {
+                if (!screenshot) ui.mouseReleased();
+            } else if (const auto* m = e->getIf<sf::Event::MouseMoved>()) {
+                if (!screenshot) ui.mouseMoved({ m->position.x, m->position.y }, shift);
+            } else if (const auto* w = e->getIf<sf::Event::MouseWheelScrolled>()) {
+                if (!screenshot) ui.wheel({ w->position.x, w->position.y }, w->delta, shift);
+            } else if (const auto* k = e->getIf<sf::Event::KeyPressed>()) {
+                onKey(k->code);
+            }
+        }
+#else
         sf::Event e;
         while (window.pollEvent(e)) {
-            bool shift = sf::Keyboard::isKeyPressed(sf::Keyboard::LShift) || sf::Keyboard::isKeyPressed(sf::Keyboard::RShift);
+            bool shift = shiftDown();
             switch (e.type) {
             case sf::Event::Closed:
-                if (!screenshot || shotDone) window.close();
+                onClose();
                 break;
             case sf::Event::Resized:
                 resizeTarget(e.size.width, e.size.height);
@@ -3551,17 +3616,13 @@ int main()
                 if (!screenshot) ui.wheel({ e.mouseWheelScroll.x, e.mouseWheelScroll.y }, e.mouseWheelScroll.delta, shift);
                 break;
             case sf::Event::KeyPressed:
-                if (e.key.code == sf::Keyboard::Escape) {
-                    if (ui.monitorOpen()) ui.closeMonitor();
-                    else window.close();
-                } else if (!screenshot) {
-                    ui.key(e.key.code);
-                }
+                onKey(e.key.code);
                 break;
             default:
                 break;
             }
         }
+#endif
 
         auto autosaveNow = std::chrono::steady_clock::now();
         if (!screenshot && std::chrono::duration<double>(autosaveNow - lastAutosave).count() >= 1.0) {
@@ -3644,7 +3705,11 @@ int main()
                 unsigned w = (unsigned)d.screenSize.w;
                 unsigned h = (unsigned)d.screenSize.h;
                 upload(w, h);
+#ifdef ZIC_SFML3
+                img.resize({ w, h }, stage.data());
+#else
                 img.create(w, h, stage.data());
+#endif
                 if (!img.saveToFile(shot)) std::cerr << "could not save " << shot << "\n";
                 shotDone = true;
                 window.close();

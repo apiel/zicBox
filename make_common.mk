@@ -1,5 +1,18 @@
 CC := g++
 
+# GCC 15 emits the `.base64` assembler directive, which binutils older than
+# 2.44 rejects. If the default g++ output can't be assembled, fall back to an
+# older installed g++ (override anyway with `make CC=...`).
+ifeq ($(shell echo '.base64 "AAAA"' | as -o /dev/null - 2>&1 >/dev/null | grep -c base64),1)
+ifeq ($(shell $(CC) -dumpversion | cut -d. -f1 | grep -cE '^(1[5-9]|[2-9][0-9])$$'),1)
+CC_FALLBACK := $(firstword $(foreach v,14 13 12,$(shell command -v g++-$(v))))
+ifneq ($(CC_FALLBACK),)
+$(info make_common: g++ >= 15 with old binutils, using $(CC_FALLBACK))
+CC := $(CC_FALLBACK)
+endif
+endif
+endif
+
 PKG_CONFIG := pkg-config
 
 MAKEFILE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
