@@ -2670,6 +2670,11 @@ private:
             if (st.on) rfill(d, r, 3, inLoop ? tr.color : alphaC(tr.color, 70));
             else rfill(d, r, 3, alphaC(Theme::cell, inLoop ? 170 : 70));
             if (st.on && inLoop) fill(d, { r.x + 1, r.y + 2, r.w - 2, 2 }, alphaC(Theme::text, 90));
+            if (st.on && st.note != 0) { // the pitch offset, written on the pad
+                char nb[8];
+                snprintf(nb, sizeof(nb), "%+d", st.note);
+                text(d, nb, r.x + r.w / 2, r.y + r.h / 2 - 4, 8, inLoop ? Theme::bg : Theme::muted, true, true);
+            }
             if (edit == i) rstroke(d, r, 3, Theme::text, 2);
             if (i % 4 == 0) {
                 char nb[8];
