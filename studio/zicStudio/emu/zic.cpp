@@ -2014,31 +2014,38 @@ private:
         else snprintf(buf, sizeof(buf), "RAM %.0f MB", procRamMb);
         textR(d, buf, cpuRect.x + cpuRect.w - 8, cy + 44, 8, Theme::muted);
 
-        // per-core strip: up to 8 bars per row, with real spacing
+        // per-core strip: one vertical meter per core, filled from the bottom.
+        // Flat bars read cleanly at this size (tiny rounded rects do not), and
+        // a core pegged at 100% is visible even when the process total is not.
         int cores = (int)coreCpuPct.size();
         if (cores <= 0) cores = 1;
         snprintf(buf, sizeof(buf), "%d CORES", cores);
         text(d, buf, cx, cy + 58, 8, Theme::faint);
-        int perRow = std::min(cores, 8);
+        int perRow = std::min(cores, 16);
         int rows = (cores + perRow - 1) / perRow;
-        float gap = perRow <= 4 ? 10.0f : 6.0f;
-        float cellH = 7.0f;
-        float cellW = (cpuRect.w - 16 - gap * (perRow - 1)) / perRow;
-        int coreTop = cy + 72;
+        int gap = perRow <= 8 ? 4 : 3;
+        int vgap = 3;
+        int cellH = std::max(6, (22 - vgap * (rows - 1)) / rows);
+        int availW = cpuRect.w - 16;
+        int cellW = std::max(2, (availW - gap * (perRow - 1)) / perRow);
+        int usedW = cellW * perRow + gap * (perRow - 1);
+        int coreLeft = cx + (availW - usedW) / 2;
+        int coreTop = cy + 71;
         for (int i = 0; i < cores; ++i) {
             int row = i / perRow, col = i % perRow;
-            Box b { cx + (int)(col * (cellW + gap)), coreTop + (int)(row * (cellH + gap)), (int)cellW, (int)cellH };
-            rfill(d, b, 3, Theme::cell);
+            Box b { coreLeft + col * (cellW + gap), coreTop + row * (cellH + vgap), cellW, cellH };
+            fill(d, b, Theme::cell);
             float lvl = coreCpuPct.empty() ? 0.0f : std::clamp(coreCpuPct[i] / 100.0f, 0.0f, 1.0f);
-            if (lvl > 0.005f) rfill(d, { b.x, b.y, (int)(b.w * lvl), b.h }, 3, loadCol(lvl));
+            int fh = (int)std::lround(b.h * lvl);
+            if (lvl > 0.02f) fh = std::max(fh, 2);
+            if (fh > 0) fill(d, { b.x, b.y + b.h - fh, b.w, fh }, loadCol(lvl));
+            else fill(d, { b.x, b.y + b.h - 1, b.w, 1 }, alphaC(Theme::cyan, 90));
         }
-        int coreBottom = coreTop + (int)(rows * (cellH + gap));
-        text(d, "click for thread details", cx, coreBottom + 1, 8, Theme::faint);
         std::time_t tt = std::time(nullptr);
         std::tm tmv {};
         localtime_r(&tt, &tmv);
         snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-        textR(d, buf, cpuRect.x + cpuRect.w - 8, coreBottom + 1, 8, Theme::faint);
+        textR(d, buf, cpuRect.x + cpuRect.w - 8, cy + 58, 8, Theme::faint);
 
         // ---- master strip, styled like a track row
         {
@@ -3046,7 +3053,7 @@ private:
             for (int i = 0; i < cores; ++i) {
                 int rr = i / cols, cc = i % cols;
                 Box b { modalRect.x + 12 + (int)(cc * (cw + gap)), cy0 + (int)(rr * 26), (int)cw, 18 };
-                rfill(d, b, 3, Theme::cell);
+                fill(d, b, Theme::cell);
                 float lvl = std::clamp(coreCpuPct[i] / 100.0f, 0.0f, 1.0f);
                 fill(d, { b.x, b.y + b.h - (int)(b.h * lvl), b.w, (int)(b.h * lvl) }, loadCol(lvl));
                 snprintf(buf, sizeof(buf), "%d", i);

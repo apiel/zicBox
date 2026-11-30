@@ -1,3 +1,9 @@
+the visual for the kick look a bit weird. Would be great if we could fix this and improve it.
+also there is an issue of view refreshing between master and the other views... thing does not get fully refresh, there are still some artifact from previous view.
+
+in studio/zicStudio
+Need to improve design of kick drum sequencer
+
 in studio/zicStudio
 resizing the windows doesnt work. We can resize smaller, but resizing bigger show black rectangle on top and bottom which are in the area bigger than the ogiginal size.
 
@@ -22,9 +28,6 @@ For the engine, the cog is super ugly, also it should be on the right side. And 
 
 in studio/zicStudio
 For FM4, I feel like the algorithm representation is a bit too complicated and could be simplified. Also animation doesnt render so well.
-
-in studio/zicStudio
-Need to improve design of kick drum sequencer
 
 in studio/zicStudio
 create drum rack engine, using FM1 808/909 engine, sequencer would have multiple drums...
