@@ -6,6 +6,7 @@ in studio/zicStudio
 for whatever reason a note cannot be longer than 8 steps, i want a note to be able to be longer... Also if the note is too long and out of bound, it should restart at the beginning of the screen... Also we need to be able to set 64 steps: 16, 32, 64.
 
 
+
 in studio/zicStudio
 the ui is ok but i am sure we could improve it somehow
 

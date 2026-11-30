@@ -142,6 +142,14 @@ struct Track {
     uint64_t prevSig = 0;
     bool prevValid = false;
 
+    // Same idea for Fm4: a short offline render of the current sound, for the
+    // OPERATOR FM card header.
+    std::unique_ptr<Fm4> fm4Preview;
+    static constexpr int FM_PREV_N = 560;
+    float fmPrev[FM_PREV_N] = {};
+    uint64_t fmPrevSig = 0;
+    bool fmPrevValid = false;
+
     std::unique_ptr<Acid32> acid;
     std::unique_ptr<Acid32Panel::Panel> acidPanel;
     std::unique_ptr<AcidSequencer> acidSeq;
@@ -179,6 +187,7 @@ struct Track {
     {
         kick = std::make_unique<Kick32v5>(SAMPLE_RATE);
         kickPreview = std::make_unique<Kick32v5>(SAMPLE_RATE);
+        fm4Preview = std::make_unique<Fm4>(SAMPLE_RATE);
         kickPanel = std::make_unique<Kick32v5Panel::Panel>(*kick);
         kickSeq = std::make_unique<Sequencer>(SAMPLE_RATE);
 
@@ -219,6 +228,32 @@ struct Track {
         }
         prevSig = sig;
         prevValid = true;
+    }
+
+    void refreshFm4Preview()
+    {
+        Param* src = fm4->getParams();
+        size_t n = fm4->getParamCount();
+        uint64_t sig = 1469598103934665603ull;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &src[i].value, sizeof(bits));
+            sig = (sig ^ bits) * 1099511628211ull;
+        }
+        if (fmPrevValid && sig == fmPrevSig) return;
+        Param* dst = fm4Preview->getParams();
+        for (size_t i = 0; i < n; ++i) dst[i].set(src[i].value);
+        fm4Preview->noteOn(60, 1.0f, false);
+        for (int i = 0; i < 600; ++i) fm4Preview->sample(); // skip the attack click
+        float peak = 0.001f;
+        for (int i = 0; i < FM_PREV_N; ++i) {
+            fmPrev[i] = fm4Preview->sample();
+            peak = std::max(peak, std::fabs(fmPrev[i]));
+        }
+        for (int i = 0; i < FM_PREV_N; ++i) fmPrev[i] /= peak;
+        fm4Preview->noteOff();
+        fmPrevSig = sig;
+        fmPrevValid = true;
     }
 
     void setType(int t)
@@ -1614,21 +1649,20 @@ private:
         float base = r.y + r.h * 0.78f;
         float amp = r.h * 0.60f;
 
-        auto plot = [&](auto fn, Color c) {
-            int py = (int)base;
+        // Unipolar curves (envelopes, filters) sit near the bottom with a soft
+        // fill; bipolar ones (waveforms) are centred on a zero line.
+        auto plot = [&](auto fn, Color c, bool bipolar = false) {
+            float b0 = bipolar ? r.y + (r.h - 3) * 0.5f : base;
+            float a0 = bipolar ? (r.h - 3) * 0.42f : amp;
+            if (bipolar) hline(d, r.x, (int)b0, r.w, alphaC(Theme::text, 26));
+            int py = (int)b0;
             for (int i = 0; i < n; ++i) {
                 float t = n > 1 ? i / (float)(n - 1) : 0.0f;
                 float v = std::clamp(fn(t), -1.0f, 1.0f);
-                int y = (int)(base - v * amp);
+                int y = (int)(b0 - v * a0);
+                if (!bipolar && y < (int)b0) d.line({ r.x + i, (int)b0 }, { r.x + i, y }, { alphaC(c, 20) });
                 if (i) d.line({ r.x + i - 1, py }, { r.x + i, y }, { c });
                 py = y;
-            }
-            py = (int)base;
-            for (int i = 0; i < n; i += 2) {
-                float t = n > 1 ? i / (float)(n - 1) : 0.0f;
-                float v = std::clamp(fn(t), 0.0f, 1.0f);
-                int y = (int)(base - v * amp);
-                if (y < (int)base) d.line({ r.x + i, (int)base }, { r.x + i, y }, { alphaC(c, 22) });
             }
         };
         auto P = [&](int pot) { return potNorm(tr, pot); };
@@ -1643,7 +1677,7 @@ private:
                     float s = std::sin(ph);
                     if (wave > 0.55f) s = std::tanh(s * 2.0f);
                     return env * s * (0.7f + 0.3f * drop);
-                }, acc);
+                }, acc, true);
             } else if (page == 1) {
                 float cut = P(12) * 2 - 1, reso = P(13);
                 plot([=](float t) {
@@ -1689,7 +1723,7 @@ private:
                     if (wave > 0.33f) s = (2.0f / 3.14159f) * std::asin(std::sin(ph));
                     if (wave > 0.66f) s = std::tanh(s * 3.0f);
                     return s;
-                }, acc);
+                }, acc, true);
             } else if (page == 1) {
                 float dcy = 0.15f + P(16) * 0.85f;
                 plot([=](float t) { return std::exp(-t / dcy * 2.5f) * (0.6f + 0.4f * P(20)); }, acc);
@@ -1710,11 +1744,21 @@ private:
                         if (d > 0) v += std::exp(-d * 9.0f) * std::pow(fb, k) * (k % 2 ? -1 : 1);
                     }
                     return v * (0.4f + 0.6f * lvl);
-                }, acc);
+                }, acc, true);
             }
         } else {
             if (page == 0) {
-                drawFmAlgorithm(d, tr, { r.x + 6, r.y + 3, r.w - 12, r.h - 9 }, true);
+                // the actual timbre at the current settings (a few cycles of note 60)
+                tr.refreshFm4Preview();
+                float cy = r.y + (r.h - 3) * 0.5f, ay = (r.h - 3) * 0.44f;
+                hline(d, r.x, (int)cy, r.w, alphaC(Theme::text, 26));
+                int py = (int)cy;
+                for (int i = 0; i < n; ++i) {
+                    int k = (int)((long long)i * (Track::FM_PREV_N - 1) / std::max(1, n - 1));
+                    int y = (int)(cy - std::clamp(tr.fmPrev[k], -1.0f, 1.0f) * ay);
+                    if (i) d.line({ r.x + i - 1, py }, { r.x + i, y }, { acc });
+                    py = y;
+                }
             } else if (page == 1) {
                 float dcy = 0.15f + P(17) * 0.85f;
                 plot([=](float t) { return std::exp(-t / dcy * 2.5f) * (0.55f + 0.45f * P(18)); }, acc);
