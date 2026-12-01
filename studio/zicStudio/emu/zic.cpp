@@ -2418,7 +2418,7 @@ private:
             int n = 5, step = 11;
             int y0 = layout.clips.y + (layout.clips.h - n * step) / 2;
             for (int k = 0; k < n; ++k)
-                text(d, std::string(1, word[k]), layout.clips.x + 4, y0 + k * step, 8, tr.color, false, true);
+                text(d, std::string(1, word[k]), layout.clips.x + 4, y0 + k * step, 8, Theme::faint, false, true);
         }
         int pend = tr.pendingClip.load();
         for (int i = 0; i < CLIP_COUNT; ++i) {
@@ -2430,22 +2430,24 @@ private:
             int ty = r.y + r.h / 2 - 6;
             if (active) {
                 rfill(d, r, 4, tr.color);
-                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::bg, false, true);
+                text(d, num, r.x + 7, c.used && c.follow != 0 ? r.y + 4 : r.y + r.h / 2 - 4, 8, Theme::bg, false, true);
             } else if (c.used) {
                 rfill(d, r, 4, mixC(Theme::cell, tr.color, 0.28f));
                 rstroke(d, r, 4, alphaC(tr.color, 140));
-                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::text);
+                text(d, num, r.x + 7, c.used && c.follow != 0 ? r.y + 4 : r.y + r.h / 2 - 4, 8, Theme::text);
             } else {
                 rfill(d, r, 4, Theme::cell);
-                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::faint);
+                text(d, num, r.x + 7, c.used && c.follow != 0 ? r.y + 4 : r.y + r.h / 2 - 4, 8, Theme::faint);
             }
             if (c.used) {
-                std::string lab = renaming ? std::string(c.name) + "_" : fitText(clipLabel(c), 12, r.w - 56);
-                if (!renaming && c.follow != 0) {
-                    if (c.repeats > 1) lab += " x" + std::to_string(c.repeats);
-                    lab += c.follow == 2 ? " >" + std::to_string(c.target + 1) : " >";
+                std::string lab = renaming ? std::string(c.name) + "_" : fitText(clipLabel(c), 12, r.w - 40);
+                textR(d, lab, r.x + r.w - 7, r.y + r.h / 2 - 6, 12, active ? Theme::bg : Theme::muted, active);
+                if (!renaming && c.follow != 0) { // follow info: small, under the number
+                    std::string fo;
+                    if (c.repeats > 1) fo = "x" + std::to_string(c.repeats) + " ";
+                    fo += c.follow == 2 ? ">" + std::to_string(c.target + 1) : ">";
+                    text(d, fo, r.x + 7, r.y + r.h - 11, 8, active ? Theme::bg : Theme::cyan);
                 }
-                textR(d, lab, r.x + r.w - 7, ty, 12, active ? Theme::bg : Theme::muted, active);
             }
             if (i == pend) rstroke(d, r, 4, Theme::amber, 2);
             if (renaming) rstroke(d, r, 4, Theme::cyan, 2);
