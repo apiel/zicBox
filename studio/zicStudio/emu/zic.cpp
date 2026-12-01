@@ -1262,6 +1262,15 @@ private:
         }
     }
 
+    // Shortens s with ".." so it fits maxW pixels instead of being cut mid-word.
+    std::string fitText(std::string_view s, int size, int maxW)
+    {
+        std::string str(s);
+        if (textW(str, size, false) <= maxW) return str;
+        while (str.size() > 1 && textW(str + "..", size, false) > maxW) str.pop_back();
+        return str + "..";
+    }
+
     void textR(Draw& d, std::string_view s, int rightX, int y, int size, Color c, bool bold = false)
     {
         if (s.empty()) return;
@@ -1578,7 +1587,7 @@ private:
                 int subX = titleX + textW(title, 12, true) + 10;
                 int subMax = (preview ? pv.x - subX - 8 : cr.x + cr.w - subX - 12);
                 text(d, title, titleX, cr.y + 12, 12, cacc, false, true);
-                if (subMax > 20) text(d, subtitle, subX, cr.y + 14, 8, Theme::muted, false, false, subMax);
+                if (subMax > 20) text(d, fitText(subtitle, 8, subMax), subX, cr.y + 14, 8, Theme::muted);
                 if (preview && pv.w > 60 && pv.h > 12) drawPreview(d, tr, p, pv, cacc);
             };
 
@@ -1595,7 +1604,7 @@ private:
                 Box pv { r.x + r.w - pvw - 12, r.y + 7, pvw, head - 14 };
                 int titleMax = std::max(40, pv.x - (r.x + 16) - 8);
                 text(d, pg.name, r.x + 16, r.y + 12, 12, acc, false, true, titleMax);
-                text(d, pg.subtitle, r.x + 16, r.y + 28, 8, Theme::muted, false, false, titleMax);
+                text(d, fitText(pg.subtitle, 8, titleMax), r.x + 16, r.y + 28, 8, Theme::muted);
                 if (pv.w > 60 && pv.h > 16) drawPreview(d, tr, p, pv, acc);
             }
 
@@ -2169,7 +2178,7 @@ private:
 
         fill(d, spec, alphaC(Theme::bg, 140));
         rstroke(d, spec, 6, Theme::cardLine);
-        drawSpectrum(d, { spec.x + 4, spec.y + 4, spec.w - 8, spec.h - 8 }, tr, Theme::cyan);
+        drawSpectrum(d, { spec.x + 4, spec.y + 16, spec.w - 8, spec.h - 20 }, tr, Theme::cyan);
         text(d, "LIVE SPECTRUM", spec.x + 6, spec.y + 4, 8, Theme::faint);
     }
 
@@ -2453,15 +2462,15 @@ private:
             seqScrollRect = { 0, 0, 0, 0 };
             seqRows = 1;
             seqCellW = seqGridRectDraw.w / (float)Sequencer::STEPS;
-            int padH = std::clamp((int)(seqCellW * 1.8f), 36, 64);
+            int padH = std::clamp((int)(seqCellW * 1.8f), 36, 84);
             seqKickPadRect = { seqGridRectDraw.x, seqGridRectDraw.y + 22, seqGridRectDraw.w, padH };
             int laneTop = seqKickPadRect.y + padH + 26;
             int free = seqGridRectDraw.y + seqGridRectDraw.h - laneTop - 10 - 28; // minus the DECAY label gap
-            int laneH = std::clamp(free * 38 / 100, 50, 110);
+            int laneH = std::clamp(free * 38 / 100, 50, 170);
             seqKickLaneRect = { seqGridRectDraw.x, laneTop, seqGridRectDraw.w, laneH };
             int waveTop = laneTop + laneH + 28;
             seqKickWaveRect = { seqGridRectDraw.x, waveTop, seqGridRectDraw.w,
-                std::clamp(seqGridRectDraw.y + seqGridRectDraw.h - waveTop - 8, 30, 56) };
+                std::clamp(seqGridRectDraw.y + seqGridRectDraw.h - waveTop - 8, 30, 120) };
             seqGridRectDraw.h = seqKickWaveRect.y + seqKickWaveRect.h + 8 - seqGridRectDraw.y; // the panel hugs its content
             seqCellH = (float)padH;
             return;
@@ -2662,7 +2671,7 @@ private:
             vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 16 == 0) ? 40 : (c % 4 == 0) ? 26 : 10));
         }
 
-        text(d, "KICK", grid.x - 6, pads.y + pads.h / 2 - 4, 8, Theme::muted, true, true);
+        textR(d, "KICK", grid.x - 6, pads.y + pads.h / 2 - 4, 8, Theme::muted, true);
         for (int i = 0; i < V; ++i) {
             const Step& st = tr.kickSeq->steps[i];
             bool inLoop = i < L;
