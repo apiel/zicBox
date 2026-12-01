@@ -104,7 +104,7 @@ public:
     void toggle() { playing ? stop() : play(); }
 
     // Next tick fires step 0 on the normal step grid (used to swap clips on the pattern boundary).
-    void rewind() { stepIndex = -1; }
+    void rewind() { stepIndex = -1; currentStep = -1; }
 
     struct TriggerEvent {
         bool noteOn = false;

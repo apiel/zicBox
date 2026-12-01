@@ -131,6 +131,8 @@ struct ThreadInfo {
 struct ClipData {
     bool used = false;
     int type = ENGINE_KICK;
+    int follow = 0; // what happens when the pattern ends: 0 = loop, 1 = play the next clip
+    char name[16] = {};
     float params[32] = {};
     int patternLength = 16;
     int transpose = 0;
@@ -490,12 +492,19 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
         // a launched clip starts on the next pattern boundary: once the last
         // step of the current pattern has fired, swap before the wrap tick
         int pend = t.pendingClip.load(std::memory_order_relaxed);
-        if (pend >= 0) {
+        if (pend >= 0 || (playNow && t.clips[t.activeClip].follow == 1)) {
             int cur, len;
             if (t.type == ENGINE_KICK) { cur = t.kickSeq->current.load(); len = std::clamp(t.kickSeq->patternLength, 1, Sequencer::STEPS); }
             else if (t.type == ENGINE_ACID) { cur = t.acidSeq->currentStep.load(); len = t.acidSeq->patternLength; }
             else { cur = t.fm4Seq->currentStep.load(); len = std::clamp(t.fm4Seq->patternLength, 1, Fm4Sequencer::STEPS); }
-            if (!playNow || cur < 0 || cur >= len - 1) {
+            bool atEnd = playNow && cur >= len - 1;
+            if (pend < 0 && atEnd) { // follow action: next used clip, wrapping around
+                for (int k = 1; k < CLIP_COUNT; ++k) {
+                    int n = (t.activeClip + k) % CLIP_COUNT;
+                    if (t.clips[n].used) { pend = n; break; }
+                }
+            }
+            if (pend >= 0 && (!playNow || cur < 0 || atEnd)) {
                 t.pendingClip.store(-1);
                 if (pend < CLIP_COUNT && t.clips[pend].used) {
                     t.captureClip(t.clips[t.activeClip]);
@@ -981,7 +990,7 @@ static Layout makeLayout(int w, int h)
     Box c = l.content;
     int pad = 8;
     // the clip bar owns the bottom of the content area
-    const int clipBarH = 74;
+    const int clipBarH = 64;
     l.clips = { c.x + pad, c.y + c.h - clipBarH, c.w - pad * 2, clipBarH - pad };
     c.h -= clipBarH;
     int visualH = std::clamp((int)(c.h * 0.18f), 120, 200);
@@ -1138,7 +1147,7 @@ public:
             seqCache.restore(d);
             drawSeqOverlay(d);
         }
-        if (!mv) drawClipBar(d);
+        if (!mv) { drawClipBar(d); drawClipMenu(d); }
         if (engineMenuTrack >= 0) drawEngineMenu(d);
         if (systemModalOpen) drawModal(d);
     }
@@ -1163,6 +1172,7 @@ public:
             fullRedraw = true;
             return;
         }
+        if (clipMenuPressed(p)) return;
         if (layout.sidebar.contains(p)) { sidebarPressed(p, button, shift); return; }
         if (masterView.load()) { masterPressed(p, button, shift); return; }
         if (layout.clips.contains(p)) { clipPressed(p, button); return; }
@@ -1199,6 +1209,7 @@ public:
             if (hp != hoverPot) { hoverPot = hp; panelDirty = true; }
         }
         if (layout.sidebar.contains(p) && engineMenuTrack < 0) chromeDirty = true;
+        if (clipMenuIdx >= 0) chromeDirty = true;
         if (seqPainting) { seqPaint(p); return; }
         if (synthDragStep >= 0 || synthDragScroll || seqHScrollDrag || kickPitchDrag) { seqMoved(p, shift); return; }
         if (dragKind == DragVolume && dragTrack >= 0 && dragTrack < TRACK_COUNT) {
@@ -2366,53 +2377,133 @@ private:
     void clipLayout()
     {
         const Box& b = layout.clips;
-        const int cols = 16, gap = 4, headH = 16;
-        int cw = std::max(8, (b.w - gap * (cols - 1)) / cols);
-        int ch = std::max(10, (b.h - headH - gap) / 2);
+        const int cols = 16, gap = 4, gutter = 18; // gutter: the vertical CLIPS label
+        int cw = std::max(8, (b.w - gutter - gap * (cols - 1)) / cols);
+        int ch = std::max(10, (b.h - gap) / 2);
         for (int i = 0; i < CLIP_COUNT; ++i) {
             int r = i / cols, c = i % cols;
-            clipCellRect[i] = { b.x + c * (cw + gap), b.y + headH + r * (ch + gap), cw, ch };
+            clipCellRect[i] = { b.x + gutter + c * (cw + gap), b.y + r * (ch + gap), cw, ch };
         }
     }
+
+    static std::string clipLabel(const ClipData& c) { return c.name[0] ? std::string(c.name) : std::string(engineShort(c.type)); }
 
     void drawClipBar(Draw& d)
     {
         clipLayout();
         Track& tr = *tracks[selectedTrack.load()];
         fill(d, { layout.clips.x - 2, layout.clips.y - 2, layout.clips.w + 4, layout.clips.h + 6 }, Theme::bg);
-        text(d, "CLIPS  TRACK " + std::to_string(tr.index + 1), layout.clips.x + 2, layout.clips.y + 2, 9, Theme::muted);
-        text(d, "click: launch / new   right click: clear", layout.clips.x + layout.clips.w - 250, layout.clips.y + 2, 9, Theme::faint);
+        // vertical "CLIPS" label (letters stacked, the font cannot rotate)
+        {
+            const char* word = "CLIPS";
+            int n = 5, step = 11;
+            int y0 = layout.clips.y + (layout.clips.h - n * step) / 2;
+            for (int k = 0; k < n; ++k)
+                text(d, std::string(1, word[k]), layout.clips.x + 4, y0 + k * step, 8, tr.color, false, true);
+        }
         int pend = tr.pendingClip.load();
         for (int i = 0; i < CLIP_COUNT; ++i) {
             const Box& r = clipCellRect[i];
             const ClipData& c = tr.clips[i];
             bool active = (i == tr.activeClip);
-            std::string label = std::to_string(i + 1);
+            bool renaming = (renameIdx == i);
+            std::string num = std::to_string(i + 1);
+            int ty = r.y + r.h / 2 - 6;
             if (active) {
                 rfill(d, r, 4, tr.color);
-                text(d, label + " " + engineShort(tr.type), r.x + 6, r.y + r.h / 2 - 5, 10, Theme::bg, false, true);
+                text(d, num, r.x + 7, ty, 12, Theme::bg, false, true);
             } else if (c.used) {
                 rfill(d, r, 4, mixC(Theme::cell, tr.color, 0.28f));
                 rstroke(d, r, 4, alphaC(tr.color, 140));
-                text(d, label + " " + engineShort(c.type), r.x + 6, r.y + r.h / 2 - 5, 10, Theme::text);
+                text(d, num, r.x + 7, ty, 12, Theme::text);
             } else {
                 rfill(d, r, 4, Theme::cell);
-                text(d, label, r.x + 6, r.y + r.h / 2 - 5, 10, Theme::faint);
+                text(d, num, r.x + 7, ty, 12, Theme::faint);
+            }
+            if (c.used) {
+                std::string lab = renaming ? std::string(c.name) + "_" : clipLabel(c);
+                if (c.follow == 1 && !renaming) lab += ">";
+                textR(d, lab, r.x + r.w - 7, ty, 12, active ? Theme::bg : Theme::muted, active);
             }
             if (i == pend) rstroke(d, r, 4, Theme::amber, 2);
+            if (renaming) rstroke(d, r, 4, Theme::cyan, 2);
         }
     }
+
+    // right click menu of a clip
+    int clipMenuIdx = -1;
+    int renameIdx = -1;
+    Box clipMenuRect, clipMenuOpt[3];
+
+    void drawClipMenu(Draw& d)
+    {
+        if (clipMenuIdx < 0) return;
+        Track& tr = *tracks[selectedTrack.load()];
+        const Box& cell = clipCellRect[clipMenuIdx];
+        int w = 150, h = 10 + 3 * 26;
+        int x = std::min(cell.x, layout.W - w - 8);
+        int y = std::max(8, cell.y - h - 2);
+        clipMenuRect = { x, y, w, h };
+        rfill(d, clipMenuRect, 8, Theme::panelBg);
+        rstroke(d, clipMenuRect, 8, tr.color);
+        const ClipData& c = tr.clips[clipMenuIdx];
+        std::string items[3] = { "Rename", std::string("Follow: ") + (c.follow == 1 ? "Next clip" : "Loop"), "Delete" };
+        for (int i = 0; i < 3; ++i) {
+            Box o { x + 5, y + 5 + i * 26, w - 10, 24 };
+            clipMenuOpt[i] = o;
+            bool off = (i == 2 && clipMenuIdx == tr.activeClip);
+            bool hot = !off && o.contains(mousePos);
+            rfill(d, o, 5, hot ? Theme::track : Theme::card);
+            text(d, items[i], o.x + 10, o.y + 7, 8, off ? Theme::faint : (i == 2 ? Theme::red : Theme::text), false, true);
+        }
+    }
+
+    bool clipMenuPressed(Point p)
+    {
+        if (clipMenuIdx < 0) return false;
+        Track& tr = *tracks[selectedTrack.load()];
+        int idx = clipMenuIdx;
+        for (int i = 0; i < 3; ++i) {
+            if (!clipMenuOpt[i].contains(p)) continue;
+            ClipData& c = tr.clips[idx];
+            if (i == 0) { renameIdx = idx; }
+            else if (i == 1) { c.follow = c.follow == 1 ? 0 : 1; }
+            else if (idx != tr.activeClip) {
+                if (tr.pendingClip.load() == idx) tr.pendingClip = -1;
+                std::lock_guard<std::mutex> lock(audioMutex);
+                c = ClipData();
+            } else return true;
+            clipMenuIdx = -1;
+            fullRedraw = true;
+            return true;
+        }
+        if (!clipMenuRect.contains(p)) { clipMenuIdx = -1; fullRedraw = true; return true; }
+        return true;
+    }
+
+public:
+    bool renaming() const { return renameIdx >= 0; }
+
+    void textInput(uint32_t ch)
+    {
+        if (renameIdx < 0) return;
+        ClipData& c = tracks[selectedTrack.load()]->clips[renameIdx];
+        size_t n = std::strlen(c.name);
+        if (ch == 8) { if (n) c.name[n - 1] = 0; }
+        else if (ch == 13 || ch == 10) renameIdx = -1;
+        else if (ch >= 32 && ch < 127 && n < sizeof(c.name) - 1) c.name[n] = (char)ch;
+        chromeDirty = true;
+    }
+private:
 
     void clipPressed(Point p, sf::Mouse::Button button)
     {
         Track& tr = *tracks[selectedTrack.load()];
+        renameIdx = -1;
         for (int i = 0; i < CLIP_COUNT; ++i) {
             if (!clipCellRect[i].contains(p)) continue;
             if (button == sf::Mouse::Button::Right) {
-                if (tr.clips[i].used && i != tr.activeClip) {
-                    if (tr.pendingClip.load() == i) tr.pendingClip = -1;
-                    tr.clips[i].used = false;
-                }
+                if (tr.clips[i].used) clipMenuIdx = i;
             } else if (tr.clips[i].used) {
                 if (i != tr.activeClip) {
                     if (transportPlaying.load()) {
@@ -4385,7 +4476,11 @@ int main()
         };
         auto onClose = [&] { if (!screenshot || shotDone) window.close(); };
         auto onKey = [&](sf::Keyboard::Key code) {
-            if (code == sf::Keyboard::Key::Escape) {
+            if (code == sf::Keyboard::Key::Escape && ui.renaming()) {
+                ui.textInput(13);
+            } else if (ui.renaming()) {
+                // typing a clip name: shortcuts stay quiet
+            } else if (code == sf::Keyboard::Key::Escape) {
                 if (ui.monitorOpen()) ui.closeMonitor();
                 else window.close();
             } else if (!screenshot) {
@@ -4409,6 +4504,8 @@ int main()
                 if (!screenshot) ui.wheel({ w->position.x, w->position.y }, w->delta, shift);
             } else if (const auto* k = e->getIf<sf::Event::KeyPressed>()) {
                 onKey(k->code);
+            } else if (const auto* tx = e->getIf<sf::Event::TextEntered>()) {
+                if (!screenshot) ui.textInput((uint32_t)tx->unicode);
             }
         }
 #else
@@ -4436,6 +4533,9 @@ int main()
                 break;
             case sf::Event::KeyPressed:
                 onKey(e.key.code);
+                break;
+            case sf::Event::TextEntered:
+                if (!screenshot) ui.textInput((uint32_t)e.text.unicode);
                 break;
             default:
                 break;
