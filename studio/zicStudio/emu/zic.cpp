@@ -2411,14 +2411,14 @@ private:
             int ty = r.y + r.h / 2 - 6;
             if (active) {
                 rfill(d, r, 4, tr.color);
-                text(d, num, r.x + 7, ty, 12, Theme::bg, false, true);
+                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::bg, false, true);
             } else if (c.used) {
                 rfill(d, r, 4, mixC(Theme::cell, tr.color, 0.28f));
                 rstroke(d, r, 4, alphaC(tr.color, 140));
-                text(d, num, r.x + 7, ty, 12, Theme::text);
+                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::text);
             } else {
                 rfill(d, r, 4, Theme::cell);
-                text(d, num, r.x + 7, ty, 12, Theme::faint);
+                text(d, num, r.x + 7, r.y + r.h / 2 - 4, 8, Theme::faint);
             }
             if (c.used) {
                 std::string lab = renaming ? std::string(c.name) + "_" : clipLabel(c);
