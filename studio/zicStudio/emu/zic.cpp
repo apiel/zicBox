@@ -2341,20 +2341,20 @@ private:
             bool mv = masterView.load();
             bool hot = masterRowRect.contains(mousePos);
             rfill(d, masterRowRect, 7, mv ? Theme::track : (hot ? Theme::cell : Theme::card));
-            rstroke(d, masterRowRect, 7, mv ? Theme::cyan : Theme::cardLine);
-            Color mc = mv ? Theme::cyan : Theme::text;
-            fill(d, { masterRowRect.x + 7, masterRowRect.y + 9, 6, 6 }, Theme::cyan);
-            text(d, "MASTER", masterRowRect.x + 18, masterRowRect.y + 6, 8, mv ? Theme::cyan : Theme::text, false, true);
+            rstroke(d, masterRowRect, 7, mv ? Theme::text : Theme::cardLine);
+            Color mc = Theme::text;
+            rfill(d, { masterRowRect.x + 8, masterRowRect.y + 7, 4, 14 }, 2, Theme::text);
+            text(d, "MASTER", masterRowRect.x + 18, masterRowRect.y + 10, 8, Theme::text, false, true);
             snprintf(buf, sizeof(buf), "%d%%", (int)std::lround(masterVolume.load() * 100));
-            textR(d, buf, masterRowRect.x + masterRowRect.w - 12, masterRowRect.y + 7, 8, mv ? mc : Theme::muted);
+            textR(d, buf, masterRowRect.x + masterRowRect.w - 12, masterRowRect.y + 10, 8, mv ? mc : Theme::muted);
             fill(d, masterVolRect, Theme::cell);
-            fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::cyan);
+            fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::text);
         }
 
         // ---- track list
         for (int i = 0; i < TRACK_COUNT; ++i) {
             Track& tr = *tracks[i];
-            bool sel = selectedTrack.load() == i;
+            bool sel = selectedTrack.load() == i && !masterView.load(); // master view owns the highlight
             Box row = trackRowRect[i];
             rfill(d, row, 7, sel ? Theme::track : Theme::card);
             rstroke(d, row, 7, sel ? tr.color : Theme::cardLine);
@@ -2425,22 +2425,25 @@ private:
         for (int i = 0; i < TRACK_COUNT; ++i) {
             Track& tr = *tracks[i];
             Box r = trackRowRect[i];
-            int h = r.h - 8;
+            int h = r.h - 16;
             if (h <= 0) continue;
-            fill(d, { r.x + r.w - 2, r.y + 4, 2, h }, Theme::cell);
+            // level meter: a slim rounded track just inside the row's right edge
+            Box mb { r.x + r.w - 6, r.y + 8, 3, h };
+            rfill(d, mb, 1, Theme::cell);
             float m = std::clamp(tr.meter.load(), 0.0f, 1.0f);
             if (tr.mute || m <= 0.02f) continue;
-            int lvl = std::clamp((int)(h * m), 1, h);
-            fill(d, { r.x + r.w - 2, r.y + 4 + h - lvl, 2, lvl }, sel == i ? tr.color : Theme::cyan);
+            int lvl = std::clamp((int)(h * m), 2, h);
+            rfill(d, { mb.x, mb.y + h - lvl, mb.w, lvl }, 1, sel == i ? tr.color : Theme::cyan);
         }
         Box r = masterRowRect;
-        int h = r.h - 8;
+        int h = r.h - 16;
         if (h > 0) {
-            fill(d, { r.x + r.w - 2, r.y + 4, 2, h }, Theme::cell);
+            Box mb { r.x + r.w - 6, r.y + 8, 3, h };
+            rfill(d, mb, 1, Theme::cell);
             float ml = std::clamp(masterMeter.load(), 0.0f, 1.0f);
             if (ml > 0.02f) {
-                int lvl = std::clamp((int)(h * ml), 1, h);
-                fill(d, { r.x + r.w - 2, r.y + 4 + h - lvl, 2, lvl }, Theme::cyan);
+                int lvl = std::clamp((int)(h * ml), 2, h);
+                rfill(d, { mb.x, mb.y + h - lvl, mb.w, lvl }, 1, Theme::text);
             }
         }
     }
@@ -2572,7 +2575,7 @@ private:
         seqBtn64 = { s.x + 330, top, 30, 18 };
         seqPageBtn[0] = { s.x + 376, top, 44, 18 };
         seqPageBtn[1] = { s.x + 424, top, 44, 18 };
-        seqClear = { s.x + s.w - 62, top, 50, 18 };
+        seqClear = { s.x + s.w - 12 - 68, top, 68, 18 };
         seqTrPlus = { seqClear.x - 12 - 20, top, 20, 18 };
         seqTrBox = { seqTrPlus.x - 4 - 46, top, 46, 18 };
         seqTrMinus = { seqTrBox.x - 4 - 20, top, 20, 18 };
@@ -2594,14 +2597,14 @@ private:
         text(d, "SEQUENCER", s.x + 28, s.y + 7, 8, Theme::text, false, true);
         char info[96];
         int plen = seqPatternLen(tr);
-        snprintf(info, sizeof(info), "%s  -  %d steps  -  1/16", engineName(tr.type), plen);
-        text(d, info, s.x + 104, s.y + 9, 8, Theme::muted);
+        snprintf(info, sizeof(info), "%s  |  %d steps  |  1/16", engineName(tr.type), plen);
+        text(d, info, s.x + 104, s.y + 11, 8, mixC(Theme::muted, Theme::text, 0.55f));
 
         auto tab = [&](Box b, const char* txt, bool active) {
             bool hot = b.contains(mousePos);
             rfill(d, b, 6, active ? Theme::neon : (hot ? Theme::track : Theme::card));
             rstroke(d, b, 6, Theme::cardLine);
-            text(d, txt, b.x + b.w / 2, b.y + 4, 8, active ? Theme::bg : Theme::muted, true, true);
+            text(d, txt, b.x + b.w / 2, b.y + 5, 8, active ? Theme::bg : Theme::text, true);
         };
         tab(seqBtn16, "16", plen == 16);
         tab(seqBtn32, "32", plen == 32);
@@ -2623,8 +2626,9 @@ private:
         }
         rfill(d, seqClear, 6, Theme::card);
         rstroke(d, seqClear, 6, Theme::cardLine);
-        if (icoTrash) icoTrash({ seqClear.x + 3, seqClear.y + 3 }, { 10, 10 }, Theme::muted);
-        text(d, "CLEAR", seqClear.x + 15, seqClear.y + 5, 8, Theme::text, false, true);
+        if (seqClear.contains(mousePos)) rstroke(d, seqClear, 6, Theme::red);
+        if (icoTrash) icoTrash({ seqClear.x + 9, seqClear.y + 4 }, { 10, 10 }, Theme::muted);
+        text(d, "CLEAR", seqClear.x + 24, seqClear.y + 5, 8, Theme::text);
         auto sym = [&](Box b, const char* txt) {
             bool hot = b.contains(mousePos);
             rfill(d, b, 6, hot ? Theme::track : Theme::cell);
@@ -2874,14 +2878,17 @@ private:
                 int nh = std::max(4, (int)cellH - 2);
                 if (nx + nw > grid.x + grid.w) nw = grid.x + grid.w - nx;
                 Color c = s.accent ? Theme::amber : (s.slide ? Theme::cyan : tr.color);
-                rfill(d, { nx, ny, nw, nh }, 2, alphaC(c, tail ? 45 : 80));
                 int vh = std::clamp((int)(nh * s.velocity), 2, nh);
-                if (!tail) fill(d, { nx, ny + nh - vh, nw, vh }, c);
-                else fill(d, { nx, ny + nh - vh, nw, vh }, alphaC(c, 110));
-                rstroke(d, { nx, ny, nw, nh }, 2, (edit == i) ? Theme::text : alphaC(c, tail ? 110 : 180));
+                if (vh >= nh - 1) { // full velocity: one solid rounded note
+                    rfill(d, { nx, ny, nw, nh }, 3, tail ? alphaC(c, 110) : c);
+                } else { // dim body, with the velocity as a rounded fill from the bottom
+                    rfill(d, { nx, ny, nw, nh }, 3, alphaC(c, tail ? 45 : 80));
+                    rfill(d, { nx, ny + nh - vh, nw, vh }, 3, tail ? alphaC(c, 110) : c);
+                }
+                if (edit == i) rstroke(d, { nx - 1, ny - 1, nw + 2, nh + 2 }, 4, Theme::text);
                 if (tail && nw > 10) text(d, "<", nx + 5, ny + nh / 2 - 4, 8, Theme::bg, true, true);
                 if (!tail && s.slide && nw > 16) text(d, ">", nx + nw - 8, ny + nh / 2 - 4, 8, Theme::bg, true, true);
-                if (!tail && s.accent) fill(d, { nx + nw - 5, ny + 2, 3, 3 }, Color { 90, 40, 10, 255 });
+                if (!tail && s.accent) rfill(d, { nx + nw - 6, ny + 3, 3, 3 }, 1, Color { 90, 40, 10, 255 });
             };
             for (int i = 0; i < count; ++i) {
                 const auto& s = steps[i];
@@ -3112,6 +3119,11 @@ private:
                 chromeDirty = true;
                 return;
             }
+        }
+        if (bpmBoxRect.contains(p) || bpmMinusRect.contains(p) || bpmPlusRect.contains(p)) {
+            transportBpm = std::clamp(transportBpm.load() + (dir > 0 ? 1.0f : -1.0f) * (shift ? 10.0f : 1.0f), 60.0f, 300.0f);
+            chromeDirty = true;
+            return;
         }
         if (masterRowRect.contains(p)) {
             masterVolume = std::clamp(masterVolume.load() + dir * 0.03f * (shift ? 5.0f : 1.0f), 0.0f, 1.0f);

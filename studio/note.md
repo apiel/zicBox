@@ -1,11 +1,4 @@
 
-in studio/zicStudio
-the whole ui is ok but i am sure we could improve it
-
-when scrolling over bpm it should increase or descrease it
-
-
-
 
 in studio/zicStudio
 we need a way to trigger a sound, with computer keyboard, but i would say also from UI.
