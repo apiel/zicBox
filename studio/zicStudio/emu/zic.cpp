@@ -1232,9 +1232,64 @@ private:
 
     // ------------------------------------------------------------ primitives
     void fill(Draw& d, Box b, Color c) { if (b.w > 0 && b.h > 0) d.filledRect({ b.x, b.y }, { b.w, b.h }, { c }); }
-    void rfill(Draw& d, Box b, int r, Color c) { if (b.w > 0 && b.h > 0) d.filledRect({ b.x, b.y }, { b.w, b.h }, (uint8_t)std::clamp(r, 0, 255), { c }); }
+    // Anti-aliased rounded rectangle covering [x, x+w) x [y, y+h). The library
+    // primitives are aliased and their fill and outline disagree by a pixel, so
+    // small boxes (buttons, chips) looked ragged. Coverage comes from the signed
+    // distance to the rounded box; only the corner squares are done per pixel.
+    static float rrSdf(const Box& b, int r, int px, int py)
+    {
+        float cx = b.w * 0.5f, cy = b.h * 0.5f;
+        float qx = std::fabs(px + 0.5f - cx) - (cx - r);
+        float qy = std::fabs(py + 0.5f - cy) - (cy - r);
+        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+    }
+    void rrPixel(Draw& d, int x, int y, Color c, float cov)
+    {
+        if (cov <= 0.0f) return;
+        c.a = (uint8_t)std::clamp((int)(c.a * std::min(cov, 1.0f) + 0.5f), 0, 255);
+        d.pixel({ x, y }, c);
+    }
+    void rrSpan(Draw& d, int x0, int x1, int y, Color c) { if (x1 > x0) d.line({ x0, y }, { x1 - 1, y }, { c }); }
+
+    void rrender(Draw& d, Box b, int r, Color c, int th, bool ring)
+    {
+        if (b.w <= 0 || b.h <= 0) return;
+        r = std::clamp(r, 0, std::min(b.w, b.h) / 2);
+        th = std::max(1, th);
+        if (r == 0) {
+            if (!ring) { for (int y = 0; y < b.h; ++y) rrSpan(d, b.x, b.x + b.w, b.y + y, c); return; }
+            for (int y = 0; y < b.h; ++y) {
+                if (y < th || y >= b.h - th) rrSpan(d, b.x, b.x + b.w, b.y + y, c);
+                else { rrSpan(d, b.x, b.x + th, b.y + y, c); rrSpan(d, b.x + b.w - th, b.x + b.w, b.y + y, c); }
+            }
+            return;
+        }
+        int m = ring ? std::min(std::max(r, th), std::min(b.w, b.h) / 2) : r;
+        auto cov = [&](int x, int y) {
+            float sd = rrSdf(b, r, x, y);
+            float o = std::clamp(0.5f - sd, 0.0f, 1.0f);
+            if (!ring) return o;
+            return o - std::clamp(0.5f - (sd + th), 0.0f, 1.0f);
+        };
+        for (int y = 0; y < b.h; ++y) {
+            bool band = y < m || y >= b.h - m;
+            if (!band) {
+                if (!ring) { rrSpan(d, b.x, b.x + b.w, b.y + y, c); continue; }
+                rrSpan(d, b.x, b.x + th, b.y + y, c);
+                rrSpan(d, b.x + b.w - th, b.x + b.w, b.y + y, c);
+                continue;
+            }
+            for (int x = 0; x < m; ++x) {
+                rrPixel(d, b.x + x, b.y + y, c, cov(x, y));
+                rrPixel(d, b.x + b.w - 1 - x, b.y + y, c, cov(b.w - 1 - x, y));
+            }
+            if (!ring || y < th || y >= b.h - th) rrSpan(d, b.x + m, b.x + b.w - m, b.y + y, c);
+        }
+    }
+    void rfill(Draw& d, Box b, int r, Color c) { rrender(d, b, r, c, 1, false); }
     void stroke(Draw& d, Box b, Color c, int th = 1) { if (b.w > 0 && b.h > 0) d.rect({ b.x, b.y }, { b.w, b.h }, { c, th }); }
-    void rstroke(Draw& d, Box b, int r, Color c, int th = 1) { if (b.w > 0 && b.h > 0) d.rect({ b.x, b.y }, { b.w, b.h }, (uint8_t)std::clamp(r, 0, 255), { c, th }); }
+    void rstroke(Draw& d, Box b, int r, Color c, int th = 1) { rrender(d, b, r, c, th, true); }
     void hline(Draw& d, int x, int y, int w, Color c) { if (w > 0) d.line({ x, y }, { x + w, y }, { c }); }
     void vline(Draw& d, int x, int y, int h, Color c) { if (h > 0) d.line({ x, y }, { x, y + h }, { c }); }
     void vdash(Draw& d, int x, int y, int h, Color c, int on = 4, int off = 4)
@@ -2304,31 +2359,40 @@ private:
             rfill(d, row, 7, sel ? Theme::track : Theme::card);
             rstroke(d, row, 7, sel ? tr.color : Theme::cardLine);
 
-            fill(d, { row.x + 7, row.y + 9, 6, 6 }, tr.color);
+            bool silent = tr.mute;
+            Color tc = silent ? Theme::faint : tr.color;
+            // header: colour chip, number, engine name
+            rfill(d, { row.x + 8, row.y + 7, 4, 14 }, 2, tc);
             snprintf(buf, sizeof(buf), "%02d", i + 1);
-            text(d, buf, row.x + 18, row.y + 6, 8, sel ? tr.color : Theme::text, false, true);
+            text(d, buf, row.x + 18, row.y + 10, 8, sel ? tc : Theme::muted, false, true);
+            text(d, engineName(tr.type), row.x + 36, row.y + 10, 8, silent ? Theme::faint : Theme::text, false, true);
 
-            Box vr { row.x + 40, row.y + 8, row.w - 90, 6 };
-            trackVolRect[i] = vr;
-            fill(d, vr, Theme::cell);
-            fill(d, { vr.x, vr.y, (int)(vr.w * tr.volume), vr.h }, sel ? tr.color : Theme::cyan);
-
-            Box mr { row.x + row.w - 44, row.y + 5, 18, 15 };
-            Box sr { row.x + row.w - 22, row.y + 5, 18, 15 };
+            // mute / solo: outlined when off, tinted fill + coloured letter when on
+            Box mr { row.x + row.w - 50, row.y + 6, 20, 16 };
+            Box sr { row.x + row.w - 27, row.y + 6, 20, 16 };
             trackMuteRect[i] = mr;
             trackSoloRect[i] = sr;
-            rfill(d, mr, 4, tr.mute ? Theme::red : Theme::cell);
-            rfill(d, sr, 4, tr.solo ? Theme::amber : Theme::cell);
-            text(d, "M", mr.x + 9, mr.y + 4, 8, tr.mute ? Theme::bg : Theme::muted, true, true);
-            text(d, "S", sr.x + 9, sr.y + 4, 8, tr.solo ? Theme::bg : Theme::muted, true, true);
+            auto toggle = [&](Box b, const char* label, bool on, Color c) {
+                rfill(d, b, 4, on ? alphaC(c, 70) : Theme::cell);
+                rstroke(d, b, 4, on ? c : Theme::cardLine);
+                text(d, label, b.x + 10, b.y + 4, 8, on ? c : Theme::faint, true, true);
+            };
+            toggle(mr, "M", tr.mute, Theme::red);
+            toggle(sr, "S", tr.solo, Theme::amber);
 
-            text(d, engineName(tr.type), row.x + 30, row.y + 24, 8, Theme::muted, false, true);
-            Box cg { row.x + 10, row.y + 22, 14, 14 };
+            // footer: engine cog and a full-width volume bar
+            Box cg { row.x + 8, row.y + 28, 14, 14 };
             trackCogRect[i] = cg;
             bool chot = cg.contains(mousePos);
             rfill(d, cg, 4, chot ? Theme::track : Theme::cell);
-            if (icoCog) icoCog({ cg.x + 1, cg.y + 1 }, { 10, 10 }, Theme::muted);
+            if (icoCog) icoCog({ cg.x + 2, cg.y + 2 }, { 10, 10 }, Theme::muted);
             else rstroke(d, cg, 4, Theme::muted);
+
+            Box vr { row.x + 30, row.y + 32, row.w - 40, 6 };
+            trackVolRect[i] = vr;
+            rfill(d, vr, 3, Theme::cell);
+            int fw = (int)(vr.w * tr.volume);
+            if (fw > 3) rfill(d, { vr.x, vr.y, fw, vr.h }, 3, silent ? Theme::faint : (sel ? tr.color : mixC(tr.color, Theme::text, 0.15f)));
         }
 
         // ---- transport
