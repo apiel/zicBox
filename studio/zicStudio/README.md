@@ -1,6 +1,6 @@
 # zicStudio
 
-One desktop window that hosts eight tracks of the zicBox instrument family:
+One desktop window that hosts ten tracks of the zicBox instrument family:
 
 - **Kick** (`Kick32v5`) · **Acid** (`Acid32`) · **Fm4**
 - every track can pick its own engine, and keeps its own panel state, sequencer
@@ -8,6 +8,7 @@ One desktop window that hosts eight tracks of the zicBox instrument family:
 - one shared transport (play/stop, BPM) drives every sequencer in lockstep
 - a fixed left sidebar with a master strip, the track list (volume, mute/solo,
   engine) and the transport
+- every track holds 32 **clips**: a clip is the engine, its 32 knobs and its sequencer pattern
 - one master FX bus (delay + reverb) fed by the per-track sends
 - one project file remembers all of it, including the window position
 
@@ -55,7 +56,7 @@ window size is re-checked every frame, so dragging the border continuously
 re-lays out the UI):
 
 - a fixed **sidebar** on the left: system/CPU card with per-core load, clock,
-  tape/FX row, master bus, the eight track strips and the transport
+  tape/FX row, master bus, the ten track strips and the transport
 - a live **engine visual** on top: the 600 ms kick hit scope, the Acid tape and
   waveform, or the FM algorithm diagram, plus a live spectrum
 - four **cards** in the middle, each with eight knobs (2 rows x 4), grouped into
@@ -66,6 +67,18 @@ re-lays out the UI):
 The visual band also carries the rolling 30 second **output tape**: an envelope
 of the selected track output that fills while the transport runs and freezes on
 stop.
+
+## Clips
+
+The bar at the bottom shows the 32 clips of the selected track. The live state of a
+track is always its active clip; your edits are saved into it when you leave it.
+
+- click a used clip — launch it (while playing it starts at the end of the pattern,
+  outlined in amber until then; when stopped it loads at once)
+- click an empty slot — create a clip there as a copy of the current state
+- right click a clip — clear it (the active clip cannot be cleared)
+
+Known limit: switching to a clip with another engine cuts the old engine's tail.
 
 ## Controls
 

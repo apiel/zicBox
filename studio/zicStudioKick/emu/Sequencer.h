@@ -63,6 +63,9 @@ public:
 
     void toggle() { playing ? stop() : play(); }
 
+    // Next tick fires step 0 on the normal step grid (used to swap clips on the pattern boundary).
+    void rewind() { index = -1; }
+
     // Call once per audio sample. Returns true if a kick must be fired (note = semitone offset).
     bool tick(int& note)
     {

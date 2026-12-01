@@ -81,7 +81,8 @@
 
 static constexpr unsigned int SAMPLE_RATE = 44100;
 static constexpr size_t NUM_FRAMES = 512;
-static constexpr int TRACK_COUNT = 8;
+static constexpr int TRACK_COUNT = 10;
+static constexpr int CLIP_COUNT = 32; // clips per track
 
 // Tape history for the output strip: a rolling min/max envelope of the last
 // 30 seconds of every track. One bucket is 256 samples (~5.8 ms), which is
@@ -125,6 +126,19 @@ struct ThreadInfo {
     int core = 0;
 };
 
+// A clip is a snapshot of one track: its engine, that engine's 32 knobs and its
+// sequencer pattern. Plain arrays only, so it can be swapped on the audio thread.
+struct ClipData {
+    bool used = false;
+    int type = ENGINE_KICK;
+    float params[32] = {};
+    int patternLength = 16;
+    int transpose = 0;
+    Step kickSteps[Sequencer::STEPS];
+    AcidStep acidSteps[AcidSequencer::STEPS];
+    Fm4Step fm4Steps[Fm4Sequencer::STEPS];
+};
+
 struct Track {
     int index = 0;
     int type = ENGINE_KICK;
@@ -160,6 +174,12 @@ struct Track {
     std::unique_ptr<Fm4Panel::Panel> fm4Panel;
     std::unique_ptr<Fm4Sequencer> fm4Seq;
     fm4_ui::Fm4Capture fm4Cap;
+
+    // clips: the track's live state is always the active clip (edits are written
+    // back into it when you leave it, or when the project is saved)
+    ClipData clips[CLIP_COUNT];
+    int activeClip = 0;
+    std::atomic<int> pendingClip { -1 }; // launched, waits for the end of the pattern
 
     float volume = 0.75f;
     float pan = 0.0f;
@@ -199,6 +219,7 @@ struct Track {
         fm4 = std::make_unique<Fm4>(SAMPLE_RATE);
         fm4Panel = std::make_unique<Fm4Panel::Panel>(*fm4);
         fm4Seq = std::make_unique<Fm4Sequencer>(SAMPLE_RATE);
+        clips[0].used = true; // the live state is clip 1 until another one is made
     }
 
     // Re-render the preview if any kick parameter (or the note) changed.
@@ -255,6 +276,73 @@ struct Track {
         fm4Preview->noteOff();
         fmPrevSig = sig;
         fmPrevValid = true;
+    }
+
+    void captureClip(ClipData& c)
+    {
+        c.used = true;
+        c.type = type;
+        if (type == ENGINE_KICK) {
+            for (int p = 0; p < 32; ++p) c.params[p] = kickPanel->param(p).value;
+            c.patternLength = kickSeq->patternLength;
+            c.transpose = kickSeq->transpose;
+            std::copy(std::begin(kickSeq->steps), std::end(kickSeq->steps), c.kickSteps);
+        } else if (type == ENGINE_ACID) {
+            for (int p = 0; p < 32; ++p) c.params[p] = acidPanel->param(p).value;
+            c.patternLength = acidSeq->patternLength;
+            c.transpose = acidSeq->transpose;
+            std::copy(std::begin(acidSeq->steps), std::end(acidSeq->steps), c.acidSteps);
+        } else {
+            for (int p = 0; p < 32; ++p) c.params[p] = fm4Panel->param(p).value;
+            c.patternLength = fm4Seq->patternLength;
+            c.transpose = fm4Seq->transpose;
+            std::copy(std::begin(fm4Seq->steps), std::end(fm4Seq->steps), c.fm4Steps);
+        }
+    }
+
+    // Caller holds audioMutex (or runs on the audio thread, which holds it).
+    void applyClip(const ClipData& c)
+    {
+        setType(c.type);
+        if (type == ENGINE_KICK) {
+            for (int p = 0; p < 32; ++p) kickPanel->param(p).set(c.params[p]);
+            kickSeq->patternLength = c.patternLength;
+            kickSeq->transpose = c.transpose;
+            std::copy(std::begin(c.kickSteps), std::end(c.kickSteps), kickSeq->steps);
+            kickSeq->rewind();
+        } else if (type == ENGINE_ACID) {
+            for (int p = 0; p < 32; ++p) acidPanel->param(p).set(c.params[p]);
+            acidSeq->patternLength = c.patternLength;
+            acidSeq->transpose = c.transpose;
+            std::copy(std::begin(c.acidSteps), std::end(c.acidSteps), acidSeq->steps);
+            acidSeq->rewind();
+        } else {
+            for (int p = 0; p < 32; ++p) fm4Panel->param(p).set(c.params[p]);
+            fm4Seq->patternLength = c.patternLength;
+            fm4Seq->transpose = c.transpose;
+            std::copy(std::begin(c.fm4Steps), std::end(c.fm4Steps), fm4Seq->steps);
+            fm4Seq->rewind();
+        }
+        prevValid = false;
+        fmPrevValid = false;
+    }
+
+    // Leave the active clip (saving its edits) and enter clip `idx`.
+    void switchClip(int idx)
+    {
+        if (idx < 0 || idx >= CLIP_COUNT || !clips[idx].used) return;
+        captureClip(clips[activeClip]);
+        activeClip = idx;
+        applyClip(clips[idx]);
+    }
+
+    // Empty slot: copy the live state into it and make it the active clip.
+    void createClip(int idx)
+    {
+        if (idx < 0 || idx >= CLIP_COUNT || clips[idx].used) return;
+        captureClip(clips[activeClip]);
+        captureClip(clips[idx]);
+        activeClip = idx;
     }
 
     void setType(int t)
@@ -398,6 +486,24 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
         t.kickSeq->bpm = bpm;
         t.acidSeq->bpm = bpm;
         t.fm4Seq->bpm = bpm;
+
+        // a launched clip starts on the next pattern boundary: once the last
+        // step of the current pattern has fired, swap before the wrap tick
+        int pend = t.pendingClip.load(std::memory_order_relaxed);
+        if (pend >= 0) {
+            int cur, len;
+            if (t.type == ENGINE_KICK) { cur = t.kickSeq->current.load(); len = std::clamp(t.kickSeq->patternLength, 1, Sequencer::STEPS); }
+            else if (t.type == ENGINE_ACID) { cur = t.acidSeq->currentStep.load(); len = t.acidSeq->patternLength; }
+            else { cur = t.fm4Seq->currentStep.load(); len = std::clamp(t.fm4Seq->patternLength, 1, Fm4Sequencer::STEPS); }
+            if (!playNow || cur < 0 || cur >= len - 1) {
+                t.pendingClip.store(-1);
+                if (pend < CLIP_COUNT && t.clips[pend].used) {
+                    t.captureClip(t.clips[t.activeClip]);
+                    t.activeClip = pend;
+                    t.applyClip(t.clips[pend]);
+                }
+            }
+        }
 
         int kickNote = 0;
         bool kickStep = t.kickSeq->tick(kickNote);
@@ -860,7 +966,7 @@ struct Layout {
     int W = 1920, H = 1080;
     bool wide = true;
     Box sidebar, content;
-    Box visual, cards, seq;
+    Box visual, cards, seq, clips;
 };
 
 static Layout makeLayout(int w, int h)
@@ -874,6 +980,10 @@ static Layout makeLayout(int w, int h)
     l.content = { sb, 0, w - sb, h };
     Box c = l.content;
     int pad = 8;
+    // the clip bar owns the bottom of the content area
+    const int clipBarH = 74;
+    l.clips = { c.x + pad, c.y + c.h - clipBarH, c.w - pad * 2, clipBarH - pad };
+    c.h -= clipBarH;
     int visualH = std::clamp((int)(c.h * 0.18f), 120, 200);
     int seqH = std::clamp((int)(c.h * 0.48f), 300, 530);
     int cardsH = c.h - visualH - seqH;
@@ -897,6 +1007,7 @@ public:
     {
         layout = makeLayout(w, h);
         sidebarLayout();
+        clipLayout();
         seqToolbar();
         seqComputeGeometry();
         fullRedraw = true;
@@ -918,6 +1029,15 @@ public:
 
     void tick()
     {
+        // clips are swapped on the audio thread at the pattern boundary
+        for (int i = 0; i < TRACK_COUNT; ++i) {
+            int ac = tracks[i]->activeClip;
+            if (ac != seenClip[i]) {
+                seenClip[i] = ac;
+                chromeDirty = true;
+                if (i == selectedTrack.load()) panelDirty = seqDirty = true;
+            }
+        }
         // the kick's decay lane follows the knobs and the tempo live
         {
             Track& st = *tracks[selectedTrack.load()];
@@ -1018,6 +1138,7 @@ public:
             seqCache.restore(d);
             drawSeqOverlay(d);
         }
+        if (!mv) drawClipBar(d);
         if (engineMenuTrack >= 0) drawEngineMenu(d);
         if (systemModalOpen) drawModal(d);
     }
@@ -1044,6 +1165,7 @@ public:
         }
         if (layout.sidebar.contains(p)) { sidebarPressed(p, button, shift); return; }
         if (masterView.load()) { masterPressed(p, button, shift); return; }
+        if (layout.clips.contains(p)) { clipPressed(p, button); return; }
         if (layout.cards.contains(p)) { cardsPressed(p, button, shift); return; }
         if (layout.seq.contains(p)) { seqPressed(p, button, shift); return; }
         if (layout.visual.contains(p)) {
@@ -2237,6 +2359,79 @@ private:
         text(d, "LIVE SPECTRUM", spec.x + 6, spec.y + 4, 8, Theme::faint);
     }
 
+    // ------------------------------------------------------------ clips
+    Box clipCellRect[CLIP_COUNT];
+    int seenClip[TRACK_COUNT] = {};
+
+    void clipLayout()
+    {
+        const Box& b = layout.clips;
+        const int cols = 16, gap = 4, headH = 16;
+        int cw = std::max(8, (b.w - gap * (cols - 1)) / cols);
+        int ch = std::max(10, (b.h - headH - gap) / 2);
+        for (int i = 0; i < CLIP_COUNT; ++i) {
+            int r = i / cols, c = i % cols;
+            clipCellRect[i] = { b.x + c * (cw + gap), b.y + headH + r * (ch + gap), cw, ch };
+        }
+    }
+
+    void drawClipBar(Draw& d)
+    {
+        clipLayout();
+        Track& tr = *tracks[selectedTrack.load()];
+        fill(d, { layout.clips.x - 2, layout.clips.y - 2, layout.clips.w + 4, layout.clips.h + 6 }, Theme::bg);
+        text(d, "CLIPS  TRACK " + std::to_string(tr.index + 1), layout.clips.x + 2, layout.clips.y + 2, 9, Theme::muted);
+        text(d, "click: launch / new   right click: clear", layout.clips.x + layout.clips.w - 250, layout.clips.y + 2, 9, Theme::faint);
+        int pend = tr.pendingClip.load();
+        for (int i = 0; i < CLIP_COUNT; ++i) {
+            const Box& r = clipCellRect[i];
+            const ClipData& c = tr.clips[i];
+            bool active = (i == tr.activeClip);
+            std::string label = std::to_string(i + 1);
+            if (active) {
+                rfill(d, r, 4, tr.color);
+                text(d, label + " " + engineShort(tr.type), r.x + 6, r.y + r.h / 2 - 5, 10, Theme::bg, false, true);
+            } else if (c.used) {
+                rfill(d, r, 4, mixC(Theme::cell, tr.color, 0.28f));
+                rstroke(d, r, 4, alphaC(tr.color, 140));
+                text(d, label + " " + engineShort(c.type), r.x + 6, r.y + r.h / 2 - 5, 10, Theme::text);
+            } else {
+                rfill(d, r, 4, Theme::cell);
+                text(d, label, r.x + 6, r.y + r.h / 2 - 5, 10, Theme::faint);
+            }
+            if (i == pend) rstroke(d, r, 4, Theme::amber, 2);
+        }
+    }
+
+    void clipPressed(Point p, sf::Mouse::Button button)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        for (int i = 0; i < CLIP_COUNT; ++i) {
+            if (!clipCellRect[i].contains(p)) continue;
+            if (button == sf::Mouse::Button::Right) {
+                if (tr.clips[i].used && i != tr.activeClip) {
+                    if (tr.pendingClip.load() == i) tr.pendingClip = -1;
+                    tr.clips[i].used = false;
+                }
+            } else if (tr.clips[i].used) {
+                if (i != tr.activeClip) {
+                    if (transportPlaying.load()) {
+                        tr.pendingClip = (tr.pendingClip.load() == i) ? -1 : i;
+                    } else {
+                        std::lock_guard<std::mutex> lock(audioMutex);
+                        tr.switchClip(i);
+                        panelDirty = seqDirty = true;
+                    }
+                }
+            } else {
+                std::lock_guard<std::mutex> lock(audioMutex);
+                tr.createClip(i);
+            }
+            chromeDirty = true;
+            return;
+        }
+    }
+
     // ------------------------------------------------------------ sidebar
     void sidebarLayout()
     {
@@ -2249,7 +2444,7 @@ private:
 
         int listTop = masterRowRect.y + masterRowRect.h + 4;
         int listBottom = H - 96;
-        int rowH = std::max(42, (listBottom - listTop) / TRACK_COUNT);
+        int rowH = std::max(36, (listBottom - listTop) / TRACK_COUNT);
         rowH = std::min(rowH, 52);
         for (int i = 0; i < TRACK_COUNT; ++i)
             trackRowRect[i] = { x + 8, listTop + i * rowH, w - 16, rowH - 4 };
@@ -3770,6 +3965,31 @@ static std::string serializeProject()
             o << " " << (s.on ? 1 : 0) << ":" << (int)s.note << ":" << s.velocity << ":"
               << (s.accent ? 1 : 0) << ":" << (s.slide ? 1 : 0) << ":" << s.length;
         o << "\n";
+
+        // clips: the active one first takes the live state
+        t.captureClip(t.clips[t.activeClip]);
+        o << "activeClip " << i << " " << t.activeClip << "\n";
+        for (int ci = 0; ci < CLIP_COUNT; ++ci) {
+            const ClipData& c = t.clips[ci];
+            if (!c.used) continue;
+            o << "clip " << i << " " << ci << " " << c.type << " " << c.patternLength << " " << c.transpose << "\n";
+            o << "clipP " << i << " " << ci;
+            for (int p = 0; p < 32; ++p) o << " " << c.params[p];
+            o << "\n";
+            o << "clipS " << i << " " << ci;
+            if (c.type == ENGINE_KICK) {
+                for (auto& s : c.kickSteps) o << " " << (s.on ? 1 : 0) << ":" << (int)s.note;
+            } else if (c.type == ENGINE_ACID) {
+                for (auto& s : c.acidSteps)
+                    o << " " << (s.on ? 1 : 0) << ":" << (int)s.note << ":" << s.velocity << ":"
+                      << (s.accent ? 1 : 0) << ":" << (s.slide ? 1 : 0) << ":" << s.length;
+            } else {
+                for (auto& s : c.fm4Steps)
+                    o << " " << (s.on ? 1 : 0) << ":" << (int)s.note << ":" << s.velocity << ":"
+                      << (s.accent ? 1 : 0) << ":" << (s.slide ? 1 : 0) << ":" << s.length;
+            }
+            o << "\n";
+        }
     }
     return o.str();
 }
@@ -3814,6 +4034,52 @@ static void loadProject(const std::string& file)
                 t.solo = solo != 0;
                 t.delaySend = std::clamp(dsend, 0.0f, 1.0f);
                 t.reverbSend = std::clamp(rsend, 0.0f, 1.0f);
+            }
+        } else if (key == "activeClip") {
+            int i, a;
+            if ((l >> i >> a) && i >= 0 && i < TRACK_COUNT) tracks[i]->activeClip = std::clamp(a, 0, CLIP_COUNT - 1);
+        } else if (key == "clip") {
+            int i, ci, type, len, trans;
+            if ((l >> i >> ci >> type >> len >> trans) && i >= 0 && i < TRACK_COUNT && ci >= 0 && ci < CLIP_COUNT) {
+                ClipData& c = tracks[i]->clips[ci];
+                c.used = true;
+                c.type = std::clamp(type, 0, ENGINE_COUNT - 1);
+                c.patternLength = len;
+                c.transpose = trans;
+            }
+        } else if (key == "clipP") {
+            int i, ci;
+            if ((l >> i >> ci) && i >= 0 && i < TRACK_COUNT && ci >= 0 && ci < CLIP_COUNT) {
+                ClipData& c = tracks[i]->clips[ci];
+                for (int p = 0; p < 32; ++p) { float v; if (!(l >> v)) break; c.params[p] = v; }
+            }
+        } else if (key == "clipS") {
+            int i, ci;
+            if ((l >> i >> ci) && i >= 0 && i < TRACK_COUNT && ci >= 0 && ci < CLIP_COUNT) {
+                ClipData& c = tracks[i]->clips[ci];
+                std::string tok;
+                int n = 0;
+                while (l >> tok) {
+                    int on = 0, note = 0, acc = 0, sl = 0;
+                    float vel = 0.8f, len = 1.0f;
+                    if (c.type == ENGINE_KICK) {
+                        if (std::sscanf(tok.c_str(), "%d:%d", &on, &note) != 2 || n >= Sequencer::STEPS) break;
+                        c.kickSteps[n].on = on != 0;
+                        c.kickSteps[n].note = (int8_t)std::clamp(note, -24, 24);
+                    } else {
+                        if (std::sscanf(tok.c_str(), "%d:%d:%f:%d:%d:%f", &on, &note, &vel, &acc, &sl, &len) != 6) break;
+                        if (c.type == ENGINE_ACID && n < AcidSequencer::STEPS) {
+                            AcidStep& st = c.acidSteps[n];
+                            st.on = on != 0; st.note = (uint8_t)std::clamp(note, 0, 127);
+                            st.velocity = vel; st.accent = acc != 0; st.slide = sl != 0; st.length = len;
+                        } else if (c.type == ENGINE_FM4 && n < Fm4Sequencer::STEPS) {
+                            Fm4Step& st = c.fm4Steps[n];
+                            st.on = on != 0; st.note = (uint8_t)std::clamp(note, 0, 127);
+                            st.velocity = vel; st.accent = acc != 0; st.slide = sl != 0; st.length = len;
+                        } else break;
+                    }
+                    ++n;
+                }
             }
         } else if (key == "param") {
             // version 2: param <track> <inst> <name> <value>
@@ -3962,7 +4228,8 @@ int main()
     prctl(PR_SET_NAME, (unsigned long)"zic-ui", 0, 0, 0);
     const Color palette[TRACK_COUNT] = {
         { 56, 212, 255, 255 }, { 255, 176, 64, 255 }, { 172, 128, 255, 255 }, { 75, 210, 130, 255 },
-        { 255, 86, 98, 255 }, { 255, 200, 60, 255 }, { 120, 180, 255, 255 }, { 240, 130, 220, 255 }
+        { 255, 86, 98, 255 }, { 255, 200, 60, 255 }, { 120, 180, 255, 255 }, { 240, 130, 220, 255 },
+        { 150, 235, 90, 255 }, { 255, 130, 80, 255 }
     };
     for (int i = 0; i < TRACK_COUNT; ++i) {
         tracks.push_back(std::make_unique<Track>(i, palette[i]));
