@@ -76,7 +76,15 @@ track is always its active clip; your edits are saved into it when you leave it.
 - click a used clip — launch it (while playing it starts at the end of the pattern,
   outlined in amber until then; when stopped it loads at once)
 - click an empty slot — create a clip there as a copy of the current state
-- right click a clip — clear it (the active clip cannot be cleared)
+- right click a clip — menu:
+  - **Rename** — type a name, Enter to confirm
+  - **Loop | Next | Go** — what happens once the clip has played its repeats: stay,
+    play the next used clip (wrapping), or go to a chosen clip
+  - **Go to clip** `- n +` — target clip (greyed unless *Go*); steps through used clips
+  - **Repeat** `- xN +` — times the pattern plays before the follow action (greyed on *Loop*)
+  - the `-`/`+` rows also respond to the mouse wheel
+  - **Delete** (not the active clip)
+- a clip with a follow action shows `x4 >` (repeats) or `>7` (go to clip 7) on its cell
 
 Known limit: switching to a clip with another engine cuts the old engine's tail.
 
