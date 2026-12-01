@@ -2245,7 +2245,7 @@ private:
         int H = layout.sidebar.h;
         cpuRect = { x + 12, 36, w - 24, 102 };
         masterRowRect = { x + 8, cpuRect.y + cpuRect.h + 12, w - 16, 46 };
-        masterVolRect = { masterRowRect.x + 10, masterRowRect.y + 29, masterRowRect.w - 24, 6 };
+        masterVolRect = { masterRowRect.x + 30, masterRowRect.y + 32, masterRowRect.w - 40, 6 }; // same geometry as the track bars
 
         int listTop = masterRowRect.y + masterRowRect.h + 4;
         int listBottom = H - 96;
@@ -2347,8 +2347,9 @@ private:
             text(d, "MASTER", masterRowRect.x + 18, masterRowRect.y + 10, 8, Theme::text, false, true);
             snprintf(buf, sizeof(buf), "%d%%", (int)std::lround(masterVolume.load() * 100));
             textR(d, buf, masterRowRect.x + masterRowRect.w - 12, masterRowRect.y + 10, 8, mv ? mc : Theme::muted);
-            fill(d, masterVolRect, Theme::cell);
-            fill(d, { masterVolRect.x, masterVolRect.y, (int)(masterVolRect.w * masterVolume.load()), masterVolRect.h }, Theme::text);
+            rfill(d, masterVolRect, 3, Theme::cell);
+            int mfw = (int)(masterVolRect.w * masterVolume.load());
+            if (mfw > 3) rfill(d, { masterVolRect.x, masterVolRect.y, mfw, masterVolRect.h }, 3, Theme::text);
         }
 
         // ---- track list
@@ -2597,7 +2598,7 @@ private:
         text(d, "SEQUENCER", s.x + 28, s.y + 7, 8, Theme::text, false, true);
         char info[96];
         int plen = seqPatternLen(tr);
-        snprintf(info, sizeof(info), "%s  |  %d steps  |  1/16", engineName(tr.type), plen);
+        snprintf(info, sizeof(info), "%s  |  %d steps  |  16th notes", engineName(tr.type), plen);
         text(d, info, s.x + 104, s.y + 11, 8, mixC(Theme::muted, Theme::text, 0.55f));
 
         auto tab = [&](Box b, const char* txt, bool active) {
