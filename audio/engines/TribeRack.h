@@ -16,7 +16,7 @@
  *   2    CP   clap         909      Tune, Tail, Drive, Level
  *   3    CH   closed hat   909      shared HAT: Tune, Level;  CH Decay
  *   4    OH   open hat     909      shared HAT: Tune, Level;  OH Decay   (CH chokes OH)
- *   5    TOM  tom / conga  808      Tune, Decay, Sound, Level
+ *   5    TOM  hi tom/conga 808      Tune, Decay, Sound, Level
  *   6    RIM  rim / clave  808      Tune, Decay, Sound, Level
  *   7    CB   cowbell      808      Tune, Decay, Level, Drive
  *   8    CY   cymbal       808      Tune, Decay, Level, Drive
@@ -54,10 +54,21 @@ public:
         static const char* n[ROWS] = { "SN8", "SN9", "CP", "CH", "OH", "TOM", "RIM", "CB", "CY" };
         return n[r];
     }
+    /* pad captions: the engine the drum comes from, and what it is */
+    static const char* rowEngine(int r)
+    {
+        static const char* n[ROWS] = { "808", "909", "909", "909", "909", "808", "808", "808", "808" };
+        return n[r];
+    }
+    static const char* rowWord(int r)
+    {
+        static const char* n[ROWS] = { "SNARE", "SNARE", "CLAP", "CLOSED HAT", "OPEN HAT", "TOM / CONGA", "RIM / CLAVE", "COWBELL", "CYMBAL" };
+        return n[r];
+    }
     static const char* rowLong(int r)
     {
         static const char* n[ROWS] = { "808 SNARE", "909 SNARE", "909 CLAP", "909 CLOSED HAT", "909 OPEN HAT",
-            "808 TOM / CONGA", "808 RIM / CLAVE", "808 COWBELL", "808 CYMBAL" };
+            "808 HIGH TOM / CONGA", "808 RIM / CLAVE", "808 COWBELL", "808 CYMBAL" };
         return n[r];
     }
 
@@ -96,11 +107,11 @@ public:
             { "chDec", "CH Decay", 9, DR_CH, 0, -1 },
             { "ohDec", "OH Decay", 9, DR_OH, 0, -1 },
             { "hatLevel", "Hat Level", 9, DR_CH, 1, DR_OH },
-            // TOM: 808 low tom / conga (Level, Tune, Decay, Sound, ...)
-            { "tomTune", "Tune", 8, D8_LT, 1, -1 },
-            { "tomDec", "Decay", 8, D8_LT, 2, -1 },
-            { "tomSound", "Sound", 8, D8_LT, 3, -1 },
-            { "tomLevel", "Level", 8, D8_LT, 0, -1 },
+            // TOM: 808 high tom / conga (Level, Tune, Decay, Sound, ...)
+            { "tomTune", "Tune", 8, D8_HT, 1, -1 },
+            { "tomDec", "Decay", 8, D8_HT, 2, -1 },
+            { "tomSound", "Sound", 8, D8_HT, 3, -1 },
+            { "tomLevel", "Level", 8, D8_HT, 0, -1 },
             // RIM: 808 rim shot / claves (Level, Tune, Decay, Sound, ...)
             { "rimTune", "Tune", 8, D8_RS, 1, -1 },
             { "rimDec", "Decay", 8, D8_RS, 2, -1 },
@@ -196,7 +207,7 @@ public:
         case CP: drum909_trigger(&d9, DR_CP, vel); break;
         case CH: drum909_trigger(&d9, DR_CH, vel); break;
         case OH: drum909_trigger(&d9, DR_OH, vel); break;
-        case TOM: drum808_trigger(&d8, D8_LT, vel); break;
+        case TOM: drum808_trigger(&d8, D8_HT, vel); break;
         case RIM: drum808_trigger(&d8, D8_RS, vel); break;
         case CB: drum808_trigger(&d8, D8_CB, vel); break;
         case CY: drum808_trigger(&d8, D8_CY, vel); break;
@@ -223,7 +234,9 @@ public:
             std::memset(fxB, 0, sizeof(float) * (size_t)c);
             drum808_render(&d8, o, fxA, fxB, c);
             drum909_render(&d9, o, fxA, fxB, c);
-            for (int i = 0; i < c; ++i) o[i] *= OUT_GAIN;
+            // Drums are short transients: next to a kick or a synth their RMS is 10 to 15 dB
+            // lower at the same peak. Gain them up and let a soft clip round the loudest hits.
+            for (int i = 0; i < c; ++i) o[i] = std::tanh(o[i] * OUT_GAIN);
             off += c;
         }
         clock += (uint64_t)n;
@@ -252,8 +265,8 @@ public:
     const float sampleRate;
 
 private:
-    /* the firmware's drums sit a little hot for a mixer strip with a master limiter */
-    static constexpr float OUT_GAIN = 0.7f;
+    /* makeup gain into the soft clip (the rack had to be mixed against the Kick / Acid / Fm4 engines) */
+    static constexpr float OUT_GAIN = 2.5f;
 
     struct Ctx { TribeRack* self; int pot; };
     Ctx ctx[PARAM_COUNT];

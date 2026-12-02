@@ -11,7 +11,7 @@ sequencer. No kick: zicStudio has the Kick engines.
 | CP | clap | 909 | Tune, Tail, Drive, Level |
 | CH | closed hat | 909 (sampled) | Hat Tune, Hat Level (shared with OH), CH Decay |
 | OH | open hat | 909 (sampled) | Hat Tune, Hat Level (shared with CH), OH Decay |
-| TOM | tom / conga | 808 | Tune, Decay, Sound, Level |
+| TOM | high tom / conga | 808 | Tune, Decay, Sound, Level |
 | RIM | rim / claves | 808 | Tune, Decay, Sound, Level |
 | CB | cowbell | 808 | Tune, Decay, Level, Drive |
 | CY | cymbal | 808 | Tune, Decay, Level, Drive |
@@ -29,7 +29,7 @@ and rim/claves.
 - `emu/TribeRackSequencer.h` — the 9-row sequencer (one pattern length for all rows)
 
 Hits are sample accurate: the studio renders the rack in segments between two
-hits. Defaults are balanced so every row's accented hit peaks around 0.5..0.7.
+hits. Defaults are balanced between rows, then gained up into a soft clip so the rack sits with the Kick / Acid / Fm4 engines.
 
 ```sh
 make -C studio/zicStudioTribeRack test

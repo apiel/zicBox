@@ -3211,8 +3211,11 @@ private:
             bool hot = b.contains(mousePos);
             rfill(d, b, 8, mixC(hot ? Theme::track : Theme::cell, rc, 0.08f + 0.80f * flash));
             rstroke(d, b, 8, mixC(Theme::cardLine, rc, muted ? 0.0f : 0.35f + 0.6f * flash));
-            text(d, TribeRack::rowName(r), b.x + b.w / 2, b.y + b.h / 2 - 10, 12, muted ? Theme::faint : mixC(rc, Theme::bg, flash * 0.8f), true, true);
-            text(d, TribeRack::rowLong(r), b.x + b.w / 2, b.y + b.h / 2 + 8, 8, muted ? Theme::faint : mixC(Theme::muted, Theme::bg, flash), true, false, b.w - 6);
+            Color cap = muted ? Theme::faint : mixC(Theme::muted, Theme::bg, flash);
+            int cy = b.y + b.h / 2;
+            text(d, TribeRack::rowName(r), b.x + b.w / 2, cy - 22, 12, muted ? Theme::faint : mixC(rc, Theme::bg, flash * 0.8f), true, true);
+            text(d, TribeRack::rowEngine(r), b.x + b.w / 2, cy - 2, 8, cap, true, true);
+            text(d, TribeRack::rowWord(r), b.x + b.w / 2, cy + 12, 8, cap, true, false, b.w - 6);
             static const char keys[N + 1] = "QWERTYUIO";
             char kb[2] = { keys[r], 0 };
             text(d, kb, b.x + 8, b.y + 6, 8, alphaC(Theme::muted, 200), false, true);

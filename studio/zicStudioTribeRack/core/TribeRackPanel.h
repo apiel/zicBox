@@ -37,7 +37,7 @@ inline const Group& group(int g)
     static const Group groups[GROUPS] = {
         { 0, 4, "808 SNARE" },     { 4, 4, "909 SNARE" },
         { 8, 4, "909 CLAP" },      { 12, 4, "909 HATS" },
-        { 16, 4, "808 TOM" },      { 20, 4, "808 RIM" },
+        { 16, 4, "808 HI TOM" },      { 20, 4, "808 RIM" },
         { 24, 4, "808 COWBELL" },  { 28, 4, "808 CYMBAL" },
     };
     return groups[g];
@@ -61,7 +61,7 @@ inline const char* help(int pot)
         "909 snare: the snappy noise level", "909 snare: decay",
         "909 clap: pitch of the filter", "909 clap: tail length", "909 clap: drive into the saturator", "909 clap: level",
         "both 909 hats: pitch of the sample", "909 closed hat: decay", "909 open hat: decay", "both 909 hats: level",
-        "808 tom / conga: pitch", "808 tom / conga: decay", "tom or conga voice", "808 tom / conga: level",
+        "808 high tom / conga: pitch", "808 high tom / conga: decay", "tom or conga voice", "808 high tom / conga: level",
         "808 rim shot / claves: pitch", "808 rim shot / claves: decay", "rim shot or claves", "808 rim / claves: level",
         "808 cowbell: pitch", "808 cowbell: decay", "808 cowbell: level", "808 cowbell: drive",
         "808 cymbal: pitch", "808 cymbal: decay", "808 cymbal: level", "808 cymbal: drive",
