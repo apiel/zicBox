@@ -11,6 +11,7 @@ run:
 
 test:
 	$(MAKE) -C harness
+	$(MAKE) -C ../zicStudioTribeRack test
 
 screenshots:
 	$(MAKE) -C emu screenshots

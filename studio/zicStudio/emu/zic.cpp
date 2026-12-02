@@ -71,10 +71,13 @@
 #include "studio/zicStudioAcid/core/Acid32Panel.h"
 #include "studio/zicStudioFm4/emu/Fm4Sequencer.h"
 #include "studio/zicStudioFm4/core/Fm4Panel.h"
+#include "studio/zicStudioTribeRack/emu/TribeRackSequencer.h"
+#include "studio/zicStudioTribeRack/core/TribeRackPanel.h"
 
 #include "audio/engines/Kick32v5.h"
 #include "audio/engines/Acid32.h"
 #include "audio/engines/Fm4.h"
+#include "audio/engines/TribeRack.h"
 #include "audio/effects/StudioFx.h"
 
 #include "ui/Capture.h"
@@ -100,6 +103,7 @@ std::atomic<int> selectedTrack(0);
 std::atomic<bool> masterView(false);
 std::atomic<int> kickTrigger { 0 };
 std::atomic<int> auditionNote { 0 };
+std::atomic<int> rackAudition { 0 }; // TribeRack: a bit per row to fire on the selected track (keyboard, pads)
 std::atomic<bool> kickMuted { false };
 std::atomic<bool> acidMuted { false };
 
@@ -114,10 +118,10 @@ std::atomic<float> fxDelayLevel(0.45f);
 std::atomic<float> fxReverbSize(0.55f);
 std::atomic<float> fxReverbLevel(0.35f);
 
-enum EngineType { ENGINE_KICK = 0, ENGINE_ACID = 1, ENGINE_FM4 = 2, ENGINE_COUNT = 3 };
+enum EngineType { ENGINE_KICK = 0, ENGINE_ACID = 1, ENGINE_FM4 = 2, ENGINE_RACK = 3, ENGINE_COUNT = 4 };
 
-static const char* engineName(int t) { return t == 0 ? "Kick32v5" : (t == 1 ? "Acid32" : "Fm4"); }
-static const char* engineShort(int t) { return t == 0 ? "KIK" : (t == 1 ? "ACD" : "FM4"); }
+static const char* engineName(int t) { return t == 0 ? "Kick32v5" : (t == 1 ? "Acid32" : (t == 2 ? "Fm4" : "TribeRack")); }
+static const char* engineShort(int t) { return t == 0 ? "KIK" : (t == 1 ? "ACD" : (t == 2 ? "FM4" : "RCK")); }
 
 struct ThreadInfo {
     int tid = 0;
@@ -141,6 +145,8 @@ struct ClipData {
     Step kickSteps[Sequencer::STEPS];
     AcidStep acidSteps[AcidSequencer::STEPS];
     Fm4Step fm4Steps[Fm4Sequencer::STEPS];
+    RackStep rackSteps[TribeRackSequencer::ROWS][TribeRackSequencer::STEPS];
+    uint16_t rackMute = 0;
 };
 
 struct Track {
@@ -178,6 +184,12 @@ struct Track {
     std::unique_ptr<Fm4Panel::Panel> fm4Panel;
     std::unique_ptr<Fm4Sequencer> fm4Seq;
     fm4_ui::Fm4Capture fm4Cap;
+
+    // TribeRack: the 808 / 909 drum rack (nine rows, one sequencer for all)
+    std::unique_ptr<TribeRack> rack;
+    std::unique_ptr<TribeRackPanel::Panel> rackPanel;
+    std::unique_ptr<TribeRackSequencer> rackSeq;
+    fm4_ui::Fm4Capture rackCap;
 
     // clips: the track's live state is always the active clip (edits are written
     // back into it when you leave it, or when the project is saved)
@@ -225,6 +237,9 @@ struct Track {
         fm4 = std::make_unique<Fm4>(SAMPLE_RATE);
         fm4Panel = std::make_unique<Fm4Panel::Panel>(*fm4);
         fm4Seq = std::make_unique<Fm4Sequencer>(SAMPLE_RATE);
+        rack = std::make_unique<TribeRack>(SAMPLE_RATE);
+        rackPanel = std::make_unique<TribeRackPanel::Panel>(*rack);
+        rackSeq = std::make_unique<TribeRackSequencer>(SAMPLE_RATE);
         clips[0].used = true; // the live state is clip 1 until another one is made
     }
 
@@ -298,6 +313,13 @@ struct Track {
             c.patternLength = acidSeq->patternLength;
             c.transpose = acidSeq->transpose;
             std::copy(std::begin(acidSeq->steps), std::end(acidSeq->steps), c.acidSteps);
+        } else if (type == ENGINE_RACK) {
+            for (int p = 0; p < 32; ++p) c.params[p] = rackPanel->param(p).value;
+            c.patternLength = rackSeq->patternLength;
+            c.transpose = 0;
+            c.rackMute = rackSeq->mute;
+            for (int r = 0; r < TribeRackSequencer::ROWS; ++r)
+                std::copy(std::begin(rackSeq->steps[r]), std::end(rackSeq->steps[r]), c.rackSteps[r]);
         } else {
             for (int p = 0; p < 32; ++p) c.params[p] = fm4Panel->param(p).value;
             c.patternLength = fm4Seq->patternLength;
@@ -322,6 +344,13 @@ struct Track {
             acidSeq->transpose = c.transpose;
             std::copy(std::begin(c.acidSteps), std::end(c.acidSteps), acidSeq->steps);
             acidSeq->rewind();
+        } else if (type == ENGINE_RACK) {
+            for (int p = 0; p < 32; ++p) rackPanel->param(p).set(c.params[p]);
+            rackSeq->patternLength = c.patternLength;
+            rackSeq->mute = c.rackMute;
+            for (int r = 0; r < TribeRackSequencer::ROWS; ++r)
+                std::copy(std::begin(c.rackSteps[r]), std::end(c.rackSteps[r]), rackSeq->steps[r]);
+            rackSeq->rewind();
         } else {
             for (int p = 0; p < 32; ++p) fm4Panel->param(p).set(c.params[p]);
             fm4Seq->patternLength = c.patternLength;
@@ -452,6 +481,21 @@ static void captureAcid(Track& t, float out)
     cap.liveLfoVal = t.acid->liveLfoVal;
 }
 
+static void triggerRack(Track& t, int row, float vel)
+{
+    t.rack->trigger(row, vel);
+    t.activeSamples = (int)(SAMPLE_RATE * 3.0f);
+    t.rackCap.hitId++;
+}
+
+static void captureRack(Track& t, float out)
+{
+    auto& cap = t.rackCap;
+    cap.ring[cap.ringPos] = out;
+    cap.ringPos = (cap.ringPos + 1) % fm4_ui::Fm4Capture::RING;
+    cap.peak = std::max(cap.peak, std::fabs(out));
+}
+
 static void captureFm4(Track& t, float out)
 {
     auto& cap = t.fm4Cap;
@@ -490,10 +534,32 @@ static int jobSel = 0;
 static void renderTrackBlock(Track& t, float bpm, int sel)
 {
     const bool playNow = transportPlaying.load();
+
+    // what every track does with a finished sample: meter, mix buffer and tape
+    auto finishFrame = [&](size_t f, float out) {
+        float peak = std::fabs(out);
+        t.peak = std::max(peak, t.peak * 0.9995f);
+        t.meter = t.peak;
+        trackBuf[t.index][f] = out;
+        // the tape runs while the transport does (or while an auditioned note
+        // is still ringing) and freezes on stop, so the take stays readable
+        if (t.tapeRecording.load() && (playNow || t.activeSamples > 0)) tapeSample(t, out);
+        else if (t.tapeFading.load()) tapeSample(t, 0.0f);
+    };
+
+    // The rack renders in segments between two hits (the firmware's own way: a
+    // hit lands on its exact sample), so its frames are finished after the loop.
+    size_t rackSeg = 0;
+    auto rackFlush = [&](size_t upto) {
+        if (upto > rackSeg) t.rack->render(&trackBuf[t.index][rackSeg], (int)(upto - rackSeg));
+        rackSeg = upto;
+    };
+
     for (size_t f = 0; f < NUM_FRAMES; ++f) {
         t.kickSeq->bpm = bpm;
         t.acidSeq->bpm = bpm;
         t.fm4Seq->bpm = bpm;
+        t.rackSeq->bpm = bpm;
 
         // a launched clip starts on the next pattern boundary: once the last
         // step of the current pattern has fired, swap before the wrap tick
@@ -503,6 +569,7 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
             int cur, len;
             if (t.type == ENGINE_KICK) { cur = t.kickSeq->current.load(); len = std::clamp(t.kickSeq->patternLength, 1, Sequencer::STEPS); }
             else if (t.type == ENGINE_ACID) { cur = t.acidSeq->currentStep.load(); len = t.acidSeq->patternLength; }
+            else if (t.type == ENGINE_RACK) { cur = t.rackSeq->currentStep.load(); len = std::clamp(t.rackSeq->patternLength, 1, TribeRackSequencer::STEPS); }
             else { cur = t.fm4Seq->currentStep.load(); len = std::clamp(t.fm4Seq->patternLength, 1, Fm4Sequencer::STEPS); }
             bool atEnd = playNow && cur >= len - 1;
             bool edge = atEnd && cur != t.lastCur; // the last step has just fired
@@ -535,6 +602,7 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
         bool kickStep = t.kickSeq->tick(kickNote);
         auto acidEv = t.acidSeq->tick();
         auto fm4Ev = t.fm4Seq->tick();
+        auto rackEv = t.rackSeq->tick();
 
         float out = 0.0f;
         if (t.type == ENGINE_KICK) {
@@ -555,6 +623,14 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
                 captureAcid(t, out);
                 --t.activeSamples;
             }
+        } else if (t.type == ENGINE_RACK) {
+            if (rackEv.mask) {
+                rackFlush(f); // everything before this sample, then the hits
+                for (int r = 0; r < TribeRackSequencer::ROWS; ++r)
+                    if (rackEv.mask & (1u << r)) triggerRack(t, r, rackEv.velocity[r]);
+            }
+            if (t.activeSamples > 0) --t.activeSamples;
+            continue; // the rack's samples are finished after the loop
         } else {
             if (fm4Ev.noteOff) t.fm4->noteOff();
             if (fm4Ev.noteOn) triggerFm4(t, fm4Ev.note, fm4Ev.velocity, fm4Ev.slide);
@@ -565,14 +641,16 @@ static void renderTrackBlock(Track& t, float bpm, int sel)
             }
         }
 
-        float peak = std::fabs(out);
-        t.peak = std::max(peak, t.peak * 0.9995f);
-        t.meter = t.peak;
-        trackBuf[t.index][f] = out;
-        // the tape runs while the transport does (or while an auditioned note
-        // is still ringing) and freezes on stop, so the take stays readable
-        if (t.tapeRecording.load() && (playNow || t.activeSamples > 0)) tapeSample(t, out);
-        else if (t.tapeFading.load()) tapeSample(t, 0.0f);
+        finishFrame(f, out);
+    }
+
+    if (t.type == ENGINE_RACK) {
+        rackFlush(NUM_FRAMES);
+        for (size_t f = 0; f < NUM_FRAMES; ++f) {
+            float out = trackBuf[t.index][f];
+            captureRack(t, out);
+            finishFrame(f, out);
+        }
     }
 }
 
@@ -644,7 +722,7 @@ void audioWorker(snd_pcm_t* pcm)
         // Idle bypass: once stopped with no voices or tape tails left (and after
         // a short hold for FX tails), do not run the DSP just to emit silence.
         bool idle = !transportPlaying.load() && auditionLeft <= 0 &&
-                    auditionNote.load() == 0 && kickTrigger.load() == 0;
+                    auditionNote.load() == 0 && kickTrigger.load() == 0 && rackAudition.load() == 0;
         if (idle) {
             for (auto& tp : tracks) {
                 if (tp->activeSamples > 0 || tp->tapeFading.load()) { idle = false; break; }
@@ -680,6 +758,7 @@ void audioWorker(snd_pcm_t* pcm)
                         t.kickSeq->play();
                         t.acidSeq->play();
                         t.fm4Seq->play();
+                        t.rackSeq->play();
                         for (int i = 0; i < TAPE_BUCKETS; ++i) { t.tapeLo[i] = 0.0f; t.tapeHi[i] = 0.0f; }
                         t.tapeWrite = 0;
                         t.tapeFill = 0;
@@ -691,6 +770,7 @@ void audioWorker(snd_pcm_t* pcm)
                         t.kickSeq->stop();
                         t.acidSeq->stop();
                         t.fm4Seq->stop();
+                        t.rackSeq->stop();
                         t.acid->noteOff();
                         t.fm4->noteOff();
                         t.tapeRecording.store(false);
@@ -704,6 +784,12 @@ void audioWorker(snd_pcm_t* pcm)
             int sel = selectedTrack.load();
             int trig = auditionNote.exchange(0);
             int kTrig = kickTrigger.exchange(0);
+            int rTrig = rackAudition.exchange(0);
+            if (rTrig && tracks[sel]->type == ENGINE_RACK) {
+                Track& t = *tracks[sel];
+                for (int r = 0; r < TribeRackSequencer::ROWS; ++r)
+                    if (rTrig & (1 << r)) triggerRack(t, r, TribeRack::stepVelocity(0.9f, false));
+            }
 
             bool anySolo = false;
             for (auto& tp : tracks) anySolo = anySolo || tp->solo;
@@ -950,6 +1036,16 @@ static const PageDef ACID_PAGES[4] = {
     { "LADDER FILTER", "4-pole 24dB ladder, accent, HPF & modulation", { 8, 9, 10, 11, 12, 13, 14, 15 }, 1 },
     { "SPATIAL FX", "overdrive, distortion, ping-pong delay & reverb", { 24, 25, 26, 27, 28, 29, 30, 31 }, 3 },
 };
+static int rGF(int g) { return TribeRackPanel::group(g).firstPot; }
+static int rGC(int g) { return TribeRackPanel::group(g).count; }
+static const char* rGN(int g) { return TribeRackPanel::group(g).name; }
+
+static const PageDef RACK_PAGES[4] = {
+    { "SNARES", "808 snare  /  909 snare", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
+    { "CLAP & HATS", "909 clap  /  909 closed + open hat (CH chokes OH)", { 8, 9, 10, 11, 12, 13, 14, 15 }, 1 },
+    { "TOM & RIM", "808 tom / conga  /  808 rim / claves", { 16, 17, 18, 19, 20, 21, 22, 23 }, 2 },
+    { "COWBELL & CYMBAL", "808 cowbell  /  808 cymbal", { 24, 25, 26, 27, 28, 29, 30, 31 }, 3 },
+};
 static const PageDef FM4_PAGES[4] = {
     { "OPERATOR FM", "algorithm, ratios, harmonics, detune", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
     { "AMP & LFO", "amp envelope, LFO rate, depth, shape", { 16, 17, 18, 19, 24, 25, 26, 27 }, 2 },
@@ -960,11 +1056,13 @@ static const PageDef FM4_PAGES[4] = {
 static const Color KICK_ACCENTS[4] = { Theme::amber, Theme::red, Theme::cyan, Theme::violet };
 static const Color ACID_ACCENTS[4] = { Theme::amber, Theme::cyan, Theme::violet, Theme::red };
 static const Color FM4_ACCENTS[4] = { Theme::violet, Theme::amber, Theme::green, Theme::cyan };
+static const Color RACK_ACCENTS[4] = { Theme::amber, Theme::cyan, Theme::green, Theme::red };
 
-static const EngineDef ENGINES[3] = {
+static const EngineDef ENGINES[4] = {
     { KICK_PAGES, KICK_ACCENTS, Kick32v5Panel::GROUPS, kGF, kGC, kGN },
     { ACID_PAGES, ACID_ACCENTS, Acid32Panel::GROUPS, aGF, aGC, aGN },
     { FM4_PAGES, FM4_ACCENTS, Fm4Panel::GROUPS, fGF, fGC, fGN },
+    { RACK_PAGES, RACK_ACCENTS, TribeRackPanel::GROUPS, rGF, rGC, rGN },
 };
 
 static const EngineDef& engineDef(int type)
@@ -1200,6 +1298,10 @@ public:
             // the live visual doubles as a trigger: click fires the selected track
             Track& tr = *tracks[selectedTrack.load()];
             if (tr.type == ENGINE_KICK) triggerAudition(tr, 60);
+            if (tr.type == ENGINE_RACK) {
+                for (int r = 0; r < TribeRack::ROWS; ++r)
+                    if (rackVisPad[r].contains(p)) rackAudition.fetch_or(1 << r);
+            }
         }
     }
 
@@ -1360,6 +1462,8 @@ private:
     Box seqGridRect, seqGridRectDraw, seqScrollRect;
     Box seqBtn16, seqBtn32, seqBtn64, seqPageBtn[2], seqHScrollRect, seqKickPadRect, seqKickLaneRect, seqKickWaveRect, seqClear, seqTrMinus, seqTrBox, seqTrPlus;
     Box stripRect[5];
+    Box rackLabelRect[TribeRack::ROWS], rackVisPad[TribeRack::ROWS]; // TribeRack: row labels (grid) and live pads (visual)
+    int rackPaintRow = -1;
     int seqRows = 4;
     float seqCellW = 10.0f;
     float seqCellH = 10.0f;
@@ -1580,6 +1684,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot).label;
         if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot).label;
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->param(pot).label;
         return tr.fm4Panel->param(pot).label;
     }
 
@@ -1587,6 +1692,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->defaultNorm(pot);
         if (tr.type == ENGINE_ACID) return tr.acidPanel->defaultNorm(pot);
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->defaultNorm(pot);
         return tr.fm4Panel->defaultNorm(pot);
     }
 
@@ -1594,6 +1700,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->norm(pot);
         if (tr.type == ENGINE_ACID) return tr.acidPanel->norm(pot);
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->norm(pot);
         return tr.fm4Panel->norm(pot);
     }
 
@@ -1601,6 +1708,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->isCentered(pot);
         if (tr.type == ENGINE_ACID) return tr.acidPanel->isCentered(pot);
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->isCentered(pot);
         return tr.fm4Panel->isCentered(pot);
     }
 
@@ -1608,6 +1716,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot);
         if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot);
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->param(pot);
         return tr.fm4Panel->param(pot);
     }
 
@@ -1615,6 +1724,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->isDetent(pot);
         if (tr.type == ENGINE_ACID) return tr.acidPanel->isDetent(pot);
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->isDetent(pot);
         return tr.fm4Panel->isDetent(pot);
     }
 
@@ -1630,6 +1740,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) tr.kickPanel->formatValue(pot, buf, n);
         else if (tr.type == ENGINE_ACID) tr.acidPanel->formatValue(pot, buf, n);
+        else if (tr.type == ENGINE_RACK) tr.rackPanel->formatValue(pot, buf, n);
         else tr.fm4Panel->formatValue(pot, buf, n);
     }
 
@@ -1637,6 +1748,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickPanel->param(pot).value;
         if (tr.type == ENGINE_ACID) return tr.acidPanel->param(pot).value;
+        if (tr.type == ENGINE_RACK) return tr.rackPanel->param(pot).value;
         return tr.fm4Panel->param(pot).value;
     }
 
@@ -1645,6 +1757,7 @@ private:
         std::lock_guard<std::mutex> lock(audioMutex);
         if (tr.type == ENGINE_KICK) tr.kickPanel->set(pot, n);
         else if (tr.type == ENGINE_ACID) tr.acidPanel->set(pot, n);
+        else if (tr.type == ENGINE_RACK) tr.rackPanel->set(pot, n);
         else tr.fm4Panel->set(pot, n);
     }
 
@@ -1653,6 +1766,7 @@ private:
         std::lock_guard<std::mutex> lock(audioMutex);
         if (tr.type == ENGINE_KICK) tr.kickPanel->setValue(pot, v);
         else if (tr.type == ENGINE_ACID) tr.acidPanel->setValue(pot, v);
+        else if (tr.type == ENGINE_RACK) tr.rackPanel->setValue(pot, v);
         else tr.fm4Panel->setValue(pot, v);
     }
 
@@ -1661,6 +1775,7 @@ private:
         std::lock_guard<std::mutex> lock(audioMutex);
         if (tr.type == ENGINE_KICK) tr.kickPanel->reset(pot);
         else if (tr.type == ENGINE_ACID) tr.acidPanel->reset(pot);
+        else if (tr.type == ENGINE_RACK) tr.rackPanel->reset(pot);
         else tr.fm4Panel->reset(pot);
     }
 
@@ -1986,6 +2101,12 @@ private:
                     return v * (0.4f + 0.6f * lvl);
                 }, acc, true);
             }
+        } else if (tr.type == ENGINE_RACK) {
+            // the two decays of the page's two drums, drawn over each other
+            static const int dec1[4] = { 3, 13, 17, 25 }, dec2[4] = { 7, 14, 21, 29 };
+            float d1 = 0.10f + P(dec1[page]) * 0.9f, d2 = 0.10f + P(dec2[page]) * 0.9f;
+            plot([=](float t) { return std::exp(-t / d1 * 2.5f); }, acc);
+            plot([=](float t) { return std::exp(-t / d2 * 2.5f) * 0.8f; }, alphaC(acc, 130));
         } else {
             if (page == 0) {
                 // the actual timbre at the current settings (a few cycles of note 60)
@@ -2046,6 +2167,7 @@ private:
         int len = 0, pos = 0;
         if (tr.type == ENGINE_KICK) { ring = tr.kickCap.ring; len = kick_ui::Capture::RING; pos = tr.kickCap.ringPos; }
         else if (tr.type == ENGINE_ACID) { ring = tr.acidCap.ring; len = acid_ui::AcidCapture::RING; pos = tr.acidCap.ringPos; }
+        else if (tr.type == ENGINE_RACK) { ring = tr.rackCap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.rackCap.ringPos; }
         else { ring = tr.fm4Cap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.fm4Cap.ringPos; }
         if (!ring || r.w <= 4) return;
         hline(d, r.x, r.y + r.h / 2, r.w, alphaC(Theme::faint, 60));
@@ -2083,6 +2205,7 @@ private:
         int len = 0, pos = 0;
         if (tr.type == ENGINE_KICK) { ring = tr.kickCap.ring; len = kick_ui::Capture::RING; pos = tr.kickCap.ringPos; }
         else if (tr.type == ENGINE_ACID) { ring = tr.acidCap.ring; len = acid_ui::AcidCapture::RING; pos = tr.acidCap.ringPos; }
+        else if (tr.type == ENGINE_RACK) { ring = tr.rackCap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.rackCap.ringPos; }
         else { ring = tr.fm4Cap.ring; len = fm4_ui::Fm4Capture::RING; pos = tr.fm4Cap.ringPos; }
         if (!ring) return;
         float mag[BINS];
@@ -2376,6 +2499,12 @@ private:
             drawRingWave(d, tr, { wave.x, wave.y + wave.h / 2, wave.w, wave.h / 2 }, Theme::green);
             snprintf(buf, sizeof(buf), "OUTPUT 30 s  /  cutoff %.0f Hz", (double)tr.acidCap.liveCutoff);
             text(d, buf, wave.x, bottom + 2, 8, Theme::faint);
+        } else if (tr.type == ENGINE_RACK) {
+            int padsW = std::min(wave.w * 3 / 5, 9 * 130);
+            Box pads { wave.x, wave.y, padsW, wave.h - 14 };
+            drawRackPads(d, tr, pads);
+            drawRingWave(d, tr, { pads.x + pads.w + 10, wave.y, wave.w - pads.w - 10, wave.h - 14 }, Theme::amber);
+            text(d, "808 / 909 DRUM RACK  -  click a pad or press Q W E R T Y U I O", wave.x + 4, bottom + 2, 8, Theme::faint);
         } else {
             Box algo { wave.x, wave.y, std::min(wave.w / 2, 280), wave.h - 14 };
             drawFmAlgorithm(d, tr, algo);
@@ -2902,11 +3031,203 @@ private:
         panelDirty = true;
     }
 
+    // ------------------------------------------------------------ TribeRack
+    // Nine drum rows share one pattern length. A cell is a hit: its bar height is
+    // the velocity, a bright full-height cell is an accent.
+    static Color rackRowColor(int r)
+    {
+        static const Color c[TribeRack::ROWS] = { Theme::amber, Theme::red, Theme::pink, Theme::cyan, Theme::green,
+            Theme::violet, { 255, 140, 60, 255 }, { 120, 180, 255, 255 }, Theme::neon };
+        return c[std::clamp(r, 0, TribeRack::ROWS - 1)];
+    }
+
+    int rackRowY(int r) const { return seqGridRectDraw.y + 16 + (int)(r * seqCellH); }
+
+    // the cell under p: step, and the row through `row`; -1 when outside the pattern
+    int rackCellAt(Point p, int& row) const
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        row = -1;
+        if (!seqGridRectDraw.contains(p) || p.y < seqGridRectDraw.y + 16) return -1;
+        row = std::clamp((int)((p.y - seqGridRectDraw.y - 16) / seqCellH), 0, TribeRack::ROWS - 1);
+        int i = (int)((p.x - seqGridRectDraw.x) / seqCellW);
+        return (i >= 0 && i < seqPatternLen(tr)) ? i : -1;
+    }
+
+    void drawRackGrid(Draw& d, Track& tr)
+    {
+        fill(d, seqGridRect, Theme::panelBg);
+        Box grid = seqGridRectDraw;
+        const int L = seqPatternLen(tr);
+        const float cw = seqCellW, ch = seqCellH;
+        rfill(d, grid, 8, Theme::panelBg);
+        rstroke(d, grid, 8, Theme::cardLine);
+        for (int c = 4; c < L; c += 8) { // every second group of four steps is a little darker
+            int x = grid.x + (int)(c * cw);
+            fill(d, { x, grid.y + 1, std::min((int)(4 * cw), grid.x + grid.w - x), grid.h - 2 }, Theme::bg);
+        }
+        for (int c = 0; c <= L; ++c) {
+            int x = grid.x + (int)(c * cw);
+            vline(d, x, grid.y, grid.h, alphaC(Theme::text, (c % 16 == 0) ? 40 : (c % 4 == 0) ? 26 : 10));
+        }
+        for (int c = 0; c < L; c += 4) {
+            char nb[8];
+            snprintf(nb, sizeof(nb), "%d", c + 1);
+            text(d, nb, grid.x + (int)(c * cw) + 2, grid.y + 5, 8, (c % 16 == 0) ? Theme::muted : Theme::faint);
+        }
+        for (int r = 0; r < TribeRack::ROWS; ++r) {
+            int y = rackRowY(r);
+            Color rc = rackRowColor(r);
+            bool muted = (tr.rackSeq->mute >> r) & 1;
+            if (r > 0) hline(d, grid.x, y, grid.w, alphaC(Theme::text, 14));
+            Box lab { seqGridRect.x, y, grid.x - seqGridRect.x, (int)ch };
+            rackLabelRect[r] = lab;
+            bool hot = lab.contains(mousePos);
+            rfill(d, { lab.x, lab.y + 1, lab.w - 4, lab.h - 2 }, 4, hot ? Theme::track : Theme::cell);
+            Color lc = muted ? Theme::faint : rc;
+            text(d, TribeRack::rowName(r), lab.x + (lab.w - 4) / 2, lab.y + (int)ch / 2 - 4, 8, lc, true, true);
+            if (muted) hline(d, lab.x + 6, lab.y + (int)ch / 2, lab.w - 16, alphaC(Theme::red, 200));
+            for (int i = 0; i < L; ++i) {
+                const RackStep& st = tr.rackSeq->steps[r][i];
+                Box cell { grid.x + (int)(i * cw) + 1, y + 1, std::max(2, (int)cw - 2), std::max(4, (int)ch - 2) };
+                rfill(d, cell, 2, alphaC(Theme::cell, 150));
+                if (!st.on) continue;
+                float v = std::clamp(st.velocity, 0.05f, 1.0f);
+                int bh = st.accent ? cell.h : std::max(3, (int)(cell.h * (0.30f + 0.70f * v)));
+                Box bar { cell.x, cell.y + cell.h - bh, cell.w, bh };
+                Color bc = muted ? alphaC(rc, 70) : (st.accent ? mixC(rc, Theme::text, 0.35f) : rc);
+                rfill(d, bar, 2, bc);
+                if (st.accent && !muted) fill(d, { bar.x + 1, bar.y + 1, bar.w - 2, 2 }, alphaC(Theme::text, 200));
+            }
+        }
+    }
+
+    void rackSetCell(Track& tr, int row, int step, bool on, bool accent = false)
+    {
+        RackStep& s = tr.rackSeq->steps[row][step];
+        if (on && !s.on && s.velocity < 0.1f) s.velocity = 0.8f;
+        s.on = on;
+        s.accent = on && accent;
+    }
+
+    void rackPressed(Point p, sf::Mouse::Button button, bool shift)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        if (seqBtn16.contains(p)) { seqSetPatternLength(tr, 16); return; }
+        if (seqBtn32.contains(p)) { seqSetPatternLength(tr, 32); return; }
+        if (seqBtn64.contains(p)) { seqSetPatternLength(tr, 64); return; }
+        if (seqClear.contains(p)) {
+            for (auto& row : tr.rackSeq->steps)
+                for (auto& s : row) s.on = false;
+            seqDirty = true;
+            return;
+        }
+        // the row labels are the pads of the keyboard: click = hit, right click = mute
+        for (int r = 0; r < TribeRack::ROWS; ++r) {
+            if (!rackLabelRect[r].contains(p)) continue;
+            if (button == sf::Mouse::Button::Right) tr.rackSeq->mute ^= (uint16_t)(1u << r);
+            else rackAudition.fetch_or(1 << r);
+            seqDirty = true;
+            return;
+        }
+        int row = -1;
+        int step = rackCellAt(p, row);
+        if (step < 0) return;
+        RackStep& s = tr.rackSeq->steps[row][step];
+        if (button == sf::Mouse::Button::Right || shift) {
+            // right click / shift: accent (an empty cell becomes an accented hit)
+            rackSetCell(tr, row, step, true, !(s.on && s.accent));
+            seqPainting = false;
+        } else {
+            rackSetCell(tr, row, step, !s.on);
+            seqPaintOn = s.on;
+            rackPaintRow = row;
+            seqPainting = true;
+            if (s.on) rackAudition.fetch_or(1 << row); // hear what you place
+        }
+        seqDirty = true;
+    }
+
+    // dragging paints the first cell's new state along its own row
+    void rackPaint(Point p)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        int row = -1;
+        int step = rackCellAt(p, row);
+        if (step < 0 || rackPaintRow < 0) return;
+        if (tr.rackSeq->steps[rackPaintRow][step].on != seqPaintOn) {
+            rackSetCell(tr, rackPaintRow, step, seqPaintOn);
+            seqDirty = true;
+        }
+    }
+
+    void rackWheel(Point p, int dir, bool shift)
+    {
+        Track& tr = *tracks[selectedTrack.load()];
+        int row = -1;
+        int step = rackCellAt(p, row);
+        if (step < 0) return;
+        RackStep& s = tr.rackSeq->steps[row][step];
+        if (!s.on) return;
+        s.velocity = std::clamp(s.velocity + dir * (shift ? 0.02f : 0.08f), 0.05f, 1.0f);
+        if (s.accent) s.accent = false; // turning the velocity means a plain hit
+        seqDirty = true;
+    }
+
+    // Computer keyboard: nine keys play the nine rows (Q W E R T Y U I O)
+    static int rackKeyRow(sf::Keyboard::Key k)
+    {
+        static const sf::Keyboard::Key keys[TribeRack::ROWS] = { sf::Keyboard::Key::Q, sf::Keyboard::Key::W,
+            sf::Keyboard::Key::E, sf::Keyboard::Key::R, sf::Keyboard::Key::T, sf::Keyboard::Key::Y,
+            sf::Keyboard::Key::U, sf::Keyboard::Key::I, sf::Keyboard::Key::O };
+        for (int r = 0; r < TribeRack::ROWS; ++r)
+            if (keys[r] == k) return r;
+        return -1;
+    }
+
+    void rackKey(sf::Keyboard::Key k)
+    {
+        int r = rackKeyRow(k);
+        if (r >= 0) rackAudition.fetch_or(1 << r);
+    }
+
+    // The live visual: nine pads that light up on every hit (click = play it),
+    // next to the output waveform.
+    void drawRackPads(Draw& d, Track& tr, Box a)
+    {
+        const int N = TribeRack::ROWS;
+        int gap = 6;
+        int pw = std::max(18, (a.w - gap * (N - 1)) / N);
+        int ph = std::max(24, a.h - 16);
+        const float now = (float)(tr.rack->clock / 44100.0);
+        for (int r = 0; r < N; ++r) {
+            Box b { a.x + r * (pw + gap), a.y, pw, ph };
+            rackVisPad[r] = b;
+            Color rc = rackRowColor(r);
+            bool muted = (tr.rackSeq->mute >> r) & 1;
+            float age = now - (float)(tr.rack->hitAt[r] / 44100.0);
+            float flash = tr.rack->hitId[r] ? std::exp(-std::max(0.0f, age) * 7.0f) * (0.55f + 0.45f * tr.rack->hitVel[r]) : 0.0f;
+            if (muted) flash = 0.0f;
+            bool hot = b.contains(mousePos);
+            rfill(d, b, 8, mixC(hot ? Theme::track : Theme::cell, rc, 0.08f + 0.80f * flash));
+            rstroke(d, b, 8, mixC(Theme::cardLine, rc, muted ? 0.0f : 0.35f + 0.6f * flash));
+            text(d, TribeRack::rowName(r), b.x + b.w / 2, b.y + b.h / 2 - 10, 12, muted ? Theme::faint : mixC(rc, Theme::bg, flash * 0.8f), true, true);
+            text(d, TribeRack::rowLong(r), b.x + b.w / 2, b.y + b.h / 2 + 8, 8, muted ? Theme::faint : mixC(Theme::muted, Theme::bg, flash), true, false, b.w - 6);
+            static const char keys[N + 1] = "QWERTYUIO";
+            char kb[2] = { keys[r], 0 };
+            text(d, kb, b.x + 8, b.y + 6, 8, alphaC(Theme::muted, 200), false, true);
+        }
+    }
+
     // ------------------------------------------------------------ sequencer
     // Sequencer view helpers. The pattern is 16, 32 or 64 steps long; up to 32
     // steps are shown at once and a longer pattern scrolls horizontally.
-    int seqVisible(Track& tr) const { return tr.type == ENGINE_KICK ? Sequencer::STEPS : std::clamp(seqPatternLen(tr), 1, 32); }
-    int seqMaxScroll(Track& tr) const { return tr.type == ENGINE_KICK ? 0 : std::max(0, seqPatternLen(tr) - seqVisible(tr)); }
+    int seqVisible(Track& tr) const
+    {
+        if (tr.type == ENGINE_RACK) return std::clamp(seqPatternLen(tr), 1, TribeRackSequencer::STEPS);
+        return tr.type == ENGINE_KICK ? Sequencer::STEPS : std::clamp(seqPatternLen(tr), 1, 32);
+    }
+    int seqMaxScroll(Track& tr) const { return (tr.type == ENGINE_KICK || tr.type == ENGINE_RACK) ? 0 : std::max(0, seqPatternLen(tr) - seqVisible(tr)); }
     int seqStart(Track& tr) const { return std::clamp(seqState[tr.index].scroll, 0, seqMaxScroll(tr)); }
     float seqMaxLen(Track& tr) const { return (float)std::max(1, seqPatternLen(tr)); }
 
@@ -2938,6 +3259,17 @@ private:
             seqCellH = (float)padH;
             return;
         }
+        if (tr.type == ENGINE_RACK) {
+            // nine rows of pads, every row as long as the pattern; no pitch, no scrolling
+            seqGridRect = { s.x + 12, s.y + 34, s.w - 24, s.h - 42 };
+            int keyW = 50, rightPad = 12;
+            seqGridRectDraw = { seqGridRect.x + keyW, seqGridRect.y, seqGridRect.w - keyW - rightPad, seqGridRect.h };
+            seqScrollRect = { 0, 0, 0, 0 };
+            seqRows = TribeRack::ROWS;
+            seqCellW = seqGridRectDraw.w / (float)seqVisible(tr);
+            seqCellH = std::max(8.0f, (seqGridRectDraw.h - 16) / (float)TribeRack::ROWS);
+            return;
+        }
         int V = seqVisible(tr);
         int keyW = 34, scrollW = 8;
         bool hs = seqMaxScroll(tr) > 0;
@@ -2955,6 +3287,7 @@ private:
         tr.kickSeq->patternLength = len;
         tr.acidSeq->patternLength = len;
         tr.fm4Seq->patternLength = len;
+        tr.rackSeq->patternLength = len;
         SeqState& st = seqState[tr.index];
         st.scroll = std::clamp(st.scroll, 0, seqMaxScroll(tr));
         if (st.edit >= len) st.edit = -1;
@@ -3031,19 +3364,21 @@ private:
             rstroke(d, b, 6, Theme::cardLine);
             text(d, txt, b.x + b.w / 2, b.y + 3, 12, Theme::text, true, true);
         };
-        sym(seqTrMinus, "-");
-        sym(seqTrPlus, "+");
-        rfill(d, seqTrBox, 6, Theme::cell);
-        rstroke(d, seqTrBox, 6, Theme::cardLine);
-        int trn = seqTranspose(tr);
-        snprintf(info, sizeof(info), "TR %+d", trn);
-        text(d, info, seqTrBox.x + seqTrBox.w / 2, seqTrBox.y + 4, 8, Theme::text, true);
+        if (tr.type != ENGINE_RACK) {
+            sym(seqTrMinus, "-");
+            sym(seqTrPlus, "+");
+            rfill(d, seqTrBox, 6, Theme::cell);
+            rstroke(d, seqTrBox, 6, Theme::cardLine);
+            int trn = seqTranspose(tr);
+            snprintf(info, sizeof(info), "TR %+d", trn);
+            text(d, info, seqTrBox.x + seqTrBox.w / 2, seqTrBox.y + 4, 8, Theme::text, true);
+        }
 
         // selected-step edit strip
         static const char* stripNames[5] = { "NOTE", "LEN", "VEL", "SLIDE", "ACC" };
         int edit = seqState[tr.index].edit;
         bool editOk = edit >= 0 && edit < plen;
-        for (int i = 0; i < 5 && tr.type != ENGINE_KICK; ++i) {
+        for (int i = 0; i < 5 && tr.type != ENGINE_KICK && tr.type != ENGINE_RACK; ++i) {
             Box b = stripRect[i];
             bool hot = b.contains(mousePos);
             rfill(d, b, 6, hot ? Theme::track : Theme::cell);
@@ -3075,6 +3410,7 @@ private:
         }
 
         if (tr.type == ENGINE_KICK) drawKickGrid(d, tr);
+        else if (tr.type == ENGINE_RACK) drawRackGrid(d, tr);
         else drawSynthGrid(d, tr);
     }
 
@@ -3322,6 +3658,13 @@ private:
         if (tr.type == ENGINE_KICK) {
             int cur = tr.kickSeq->current.load();
             if (cur < 0 || cur >= Sequencer::STEPS) return;
+            int x = seqGridRectDraw.x + (int)(cur * seqCellW);
+            fill(d, { x, seqGridRectDraw.y, std::max(2, (int)seqCellW), seqGridRectDraw.h }, alphaC(Theme::neon, 22));
+            vline(d, x, seqGridRectDraw.y, seqGridRectDraw.h, alphaC(Theme::neon, 170));
+        } else if (tr.type == ENGINE_RACK) {
+            int cur = tr.rackSeq->currentStep.load();
+            int V = seqVisible(tr);
+            if (cur < 0 || cur >= V) return;
             int x = seqGridRectDraw.x + (int)(cur * seqCellW);
             fill(d, { x, seqGridRectDraw.y, std::max(2, (int)seqCellW), seqGridRectDraw.h }, alphaC(Theme::neon, 22));
             vline(d, x, seqGridRectDraw.y, seqGridRectDraw.h, alphaC(Theme::neon, 170));
@@ -3577,6 +3920,7 @@ private:
     int seqPatternLen(Track& tr) const
     {
         int len = tr.type == ENGINE_KICK ? tr.kickSeq->patternLength
+            : tr.type == ENGINE_RACK     ? tr.rackSeq->patternLength
                                          : (tr.type == ENGINE_ACID ? tr.acidSeq->patternLength : tr.fm4Seq->patternLength);
         return std::clamp(len, 1, 64);
     }
@@ -3642,6 +3986,7 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
+        if (tr.type == ENGINE_RACK) { rackPressed(p, button, shift); return; }
 
         if (seqBtn16.contains(p)) { seqSetPatternLength(tr, 16); return; }
         if (seqBtn32.contains(p)) { seqSetPatternLength(tr, 32); return; }
@@ -3775,6 +4120,7 @@ private:
     void seqPaint(Point p)
     {
         Track& tr = *tracks[selectedTrack.load()];
+        if (tr.type == ENGINE_RACK) { rackPaint(p); return; }
         int noteOut = 0;
         int step = seqStepAt(p, noteOut);
         if (step < 0) return;
@@ -3799,6 +4145,7 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
+        if (tr.type == ENGINE_RACK) return;
         if (seqHScrollDrag) {
             int L = seqPatternLen(tr), V = seqVisible(tr);
             int tw = std::max(24, (int)(seqHScrollRect.w * (float)V / L));
@@ -3841,6 +4188,7 @@ private:
         SeqState& st = seqState[tr.index];
         bool alt = sf::Keyboard::isKeyPressed(sf::Keyboard::Key::LAlt) || sf::Keyboard::isKeyPressed(sf::Keyboard::Key::RAlt);
         int dir = delta > 0 ? 1 : -1;
+        if (tr.type == ENGINE_RACK) { rackWheel(p, dir, shift); return; }
 
         if (seqTrMinus.contains(p) || seqTrBox.contains(p) || seqTrPlus.contains(p)) {
             int& t = seqTranspose(tr);
@@ -3916,6 +4264,7 @@ private:
     {
         Track& tr = *tracks[selectedTrack.load()];
         SeqState& st = seqState[tr.index];
+        if (tr.type == ENGINE_RACK) { rackKey(k); return; }
         if (tr.type == ENGINE_KICK) return;
         if (k == sf::Keyboard::Key::Tab) {
             st.scroll = (st.scroll == 0) ? seqMaxScroll(tr) : 0;
@@ -3936,6 +4285,7 @@ private:
     {
         if (tr.type == ENGINE_KICK) return tr.kickSeq->transpose;
         if (tr.type == ENGINE_ACID) return tr.acidSeq->transpose;
+        if (tr.type == ENGINE_RACK) return tr.rackSeq->transpose;
         return tr.fm4Seq->transpose;
     }
 
@@ -4146,6 +4496,7 @@ static std::string serializeProject()
         dump("kick", *t.kickPanel);
         dump("acid", *t.acidPanel);
         dump("fm4", *t.fm4Panel);
+        dump("rack", *t.rackPanel);
 
         o << "seqKick " << i << " " << t.kickSeq->transpose;
         for (auto& s : t.kickSeq->steps)
@@ -4166,6 +4517,14 @@ static std::string serializeProject()
               << (s.accent ? 1 : 0) << ":" << (s.slide ? 1 : 0) << ":" << s.length;
         o << "\n";
 
+        o << "seqRack " << i << " " << t.rackSeq->patternLength << " " << t.rackSeq->mute << "\n";
+        for (int r = 0; r < TribeRackSequencer::ROWS; ++r) {
+            o << "seqRackRow " << i << " " << r;
+            for (auto& s : t.rackSeq->steps[r])
+                o << " " << (s.on ? 1 : 0) << ":" << s.velocity << ":" << (s.accent ? 1 : 0);
+            o << "\n";
+        }
+
         // clips: the active one first takes the live state
         t.captureClip(t.clips[t.activeClip]);
         o << "activeClip " << i << " " << t.activeClip << "\n";
@@ -4178,8 +4537,12 @@ static std::string serializeProject()
             o << "clipP " << i << " " << ci;
             for (int p = 0; p < 32; ++p) o << " " << c.params[p];
             o << "\n";
+            if (c.type == ENGINE_RACK) o << "clipM " << i << " " << ci << " " << c.rackMute << "\n";
             o << "clipS " << i << " " << ci;
-            if (c.type == ENGINE_KICK) {
+            if (c.type == ENGINE_RACK) {
+                for (auto& row : c.rackSteps)
+                    for (auto& s : row) o << " " << (s.on ? 1 : 0) << ":" << s.velocity << ":" << (s.accent ? 1 : 0);
+            } else if (c.type == ENGINE_KICK) {
                 for (auto& s : c.kickSteps) o << " " << (s.on ? 1 : 0) << ":" << (int)s.note;
             } else if (c.type == ENGINE_ACID) {
                 for (auto& s : c.acidSteps)
@@ -4268,6 +4631,10 @@ static void loadProject(const std::string& file)
                 ClipData& c = tracks[i]->clips[ci];
                 for (int p = 0; p < 32; ++p) { float v; if (!(l >> v)) break; c.params[p] = v; }
             }
+        } else if (key == "clipM") {
+            int i, ci, m;
+            if ((l >> i >> ci >> m) && i >= 0 && i < TRACK_COUNT && ci >= 0 && ci < CLIP_COUNT)
+                tracks[i]->clips[ci].rackMute = (uint16_t)(m & 0x1ff);
         } else if (key == "clipS") {
             int i, ci;
             if ((l >> i >> ci) && i >= 0 && i < TRACK_COUNT && ci >= 0 && ci < CLIP_COUNT) {
@@ -4277,7 +4644,12 @@ static void loadProject(const std::string& file)
                 while (l >> tok) {
                     int on = 0, note = 0, acc = 0, sl = 0;
                     float vel = 0.8f, len = 1.0f;
-                    if (c.type == ENGINE_KICK) {
+                    if (c.type == ENGINE_RACK) {
+                        if (n >= TribeRackSequencer::ROWS * TribeRackSequencer::STEPS) break;
+                        if (std::sscanf(tok.c_str(), "%d:%f:%d", &on, &vel, &acc) != 3) break;
+                        RackStep& st = c.rackSteps[n / TribeRackSequencer::STEPS][n % TribeRackSequencer::STEPS];
+                        st.on = on != 0; st.velocity = std::clamp(vel, 0.0f, 1.0f); st.accent = acc != 0;
+                    } else if (c.type == ENGINE_KICK) {
                         if (std::sscanf(tok.c_str(), "%d:%d", &on, &note) != 2 || n >= Sequencer::STEPS) break;
                         c.kickSteps[n].on = on != 0;
                         c.kickSteps[n].note = (int8_t)std::clamp(note, -24, 24);
@@ -4323,6 +4695,7 @@ static void loadProject(const std::string& file)
             if (inst == "kick") apply(*t.kickPanel);
             else if (inst == "acid") apply(*t.acidPanel);
             else if (inst == "fm4") apply(*t.fm4Panel);
+            else if (inst == "rack") apply(*t.rackPanel);
         } else if (key == "stepsKick") {
             // version 1 flat kick notes (-100 = off)
             int i;
@@ -4409,6 +4782,22 @@ static void loadProject(const std::string& file)
                     st.slide = slide != 0;
                     st.length = std::clamp(length, 0.1f, 64.0f);
                 }
+            }
+        } else if (key == "seqRack") {
+            int i, len = 16, mask = 0;
+            if (!(l >> i >> len >> mask) || i < 0 || i >= TRACK_COUNT) continue;
+            tracks[i]->rackSeq->patternLength = std::clamp(len, 1, TribeRackSequencer::STEPS);
+            tracks[i]->rackSeq->mute = (uint16_t)(mask & 0x1ff);
+        } else if (key == "seqRackRow") {
+            int i, r;
+            if (!(l >> i >> r) || i < 0 || i >= TRACK_COUNT || r < 0 || r >= TribeRackSequencer::ROWS) continue;
+            std::string tok;
+            for (int st = 0; st < TribeRackSequencer::STEPS && (l >> tok); ++st) {
+                int on = 0, acc = 0;
+                float vel = 0.8f;
+                if (std::sscanf(tok.c_str(), "%d:%f:%d", &on, &vel, &acc) != 3) break;
+                RackStep& s = tracks[i]->rackSeq->steps[r][st];
+                s.on = on != 0; s.velocity = std::clamp(vel, 0.0f, 1.0f); s.accent = acc != 0;
             }
         } else if (key == "seqFm4") {
             int i, len = 16, trans = 0;

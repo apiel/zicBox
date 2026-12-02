@@ -2,7 +2,7 @@
 
 One desktop window that hosts ten tracks of the zicBox instrument family:
 
-- **Kick** (`Kick32v5`) · **Acid** (`Acid32`) · **Fm4**
+- **Kick** (`Kick32v5`) · **Acid** (`Acid32`) · **Fm4** · **TribeRack** (808 / 909 drum rack)
 - every track can pick its own engine, and keeps its own panel state, sequencer
   and mixer strip
 - one shared transport (play/stop, BPM) drives every sequencer in lockstep
@@ -120,6 +120,15 @@ Known limit: switching to a clip with another engine cuts the old engine's tail.
 - `16` / `32` — pattern length for Acid and Fm4
 - `CLEAR` — clear the whole pattern
 
+**TribeRack sequencer** — nine rows (SN8, SN9, CP, CH, OH, TOM, RIM, CB, CY), one
+drum each, all as long as the pattern (`16` / `32` / `64`, no polymeter)
+
+- click a cell — toggle a hit (you hear it); drag along a row to paint
+- right click, or shift+click — accent (an empty cell becomes an accented hit)
+- wheel over a hit — velocity (the bar height of the cell)
+- click a row label — play that drum; right click it — mute the row
+- keys `Q W E R T Y U I O` play the nine rows, and so do the live pads above
+
 **Instrument panel**
 
 - four cards of eight knobs (2 rows x 4), matching the engine's parameter order
@@ -155,8 +164,8 @@ The loader is backward compatible with the first `zicStudio` state files.
 ## Verification
 
 ```sh
-make -C studio/zicStudio test          # offline DSP + sequencer + FX harness
-make -C studio/zicStudio screenshots   # renders 3 engines + narrow layout headlessly
+make -C studio/zicStudio test          # offline DSP + sequencer + FX harness (+ TribeRack)
+make -C studio/zicStudio screenshots   # renders 4 engines + narrow layout headlessly
 ```
 
 Screenshots are written to `studio/zicStudio/emu/build/screenshots/` and the

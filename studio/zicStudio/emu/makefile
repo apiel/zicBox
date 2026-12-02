@@ -16,18 +16,27 @@ all: build_zic run
 SCREEN_BUFFER_W ?= 8192
 SCREEN_BUFFER_H ?= 4096
 
-build_zic:
+# The TribeRack drum DSP (808 / 909 from the FM-1 firmware) is plain C99: built
+# as C (g++ -x c keeps the one toolchain) and linked in.
+TRIBE_DIR := ../../../audio/engines/tribe
+TRIBE_OBJ := $(BUILD_DIR)/drum808.o $(BUILD_DIR)/drum909.o
+
+$(BUILD_DIR)/%.o: $(TRIBE_DIR)/%.c $(wildcard $(TRIBE_DIR)/*.h)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -O2 -g -std=c++17 -fms-extensions -fpermissive -w -o $(BUILD_DIR)/zic zic.cpp -DZIC_SCREEN_BUFFER_W=$(SCREEN_BUFFER_W) -DZIC_SCREEN_BUFFER_H=$(SCREEN_BUFFER_H) $(INC) $(ALSA) $(CFLAGS) $(LDFLAGS) $(SFML)
+	$(CC) -x c -std=gnu99 -O2 -ffp-contract=off -c -o $@ $<
+
+build_zic: $(TRIBE_OBJ)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -O2 -g -std=c++17 -fms-extensions -fpermissive -w -o $(BUILD_DIR)/zic zic.cpp $(TRIBE_OBJ) -DZIC_SCREEN_BUFFER_W=$(SCREEN_BUFFER_W) -DZIC_SCREEN_BUFFER_H=$(SCREEN_BUFFER_H) $(INC) $(ALSA) $(CFLAGS) $(LDFLAGS) $(SFML)
 
 run:
 	$(BUILD_DIR)/zic
 
-# Render the three engines plus the narrow layout without needing sound, then
+# Render the four engines plus the narrow layout without needing sound, then
 # check the captures are real images rather than empty frames.
 screenshots: build_zic
 	@mkdir -p $(SCREENSHOT_DIR)
-	@for t in 0 1 2; do \
+	@for t in 0 1 2 3; do \
 		echo "rendering track $$t"; \
 		ZIC_SILENT=1 ZIC_SCREENSHOT=$(CURDIR)/$(SCREENSHOT_DIR)/track$$t.png ZIC_DEMO=1 ZIC_TRACK=$$t $(BUILD_DIR)/zic || exit 1; \
 	done

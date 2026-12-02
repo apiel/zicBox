@@ -5,6 +5,7 @@ we need a way to trigger a sound, with computer keyboard, but i would say also f
 
 in studio/zicStudio
 create drum rack engine, using FM1 808/909 engine, sequencer would have multiple drums...
+~/Music/fm1/fm1-tribe
 
 in studio/zicStudio
 wavetable engine.
