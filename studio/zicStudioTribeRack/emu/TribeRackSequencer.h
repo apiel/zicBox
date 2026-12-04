@@ -45,7 +45,7 @@ public:
         loadDefault();
     }
 
-    /* a plain breakbeat to hear the rack at once: backbeat snares, hats, a clap, a cowbell */
+    /* a plain breakbeat to hear the rack at once: backbeat snares, hats, a clap, a cowbell, both kicks */
     void loadDefault()
     {
         clear();
@@ -62,7 +62,8 @@ public:
         hit(TribeRack::CP, 12, 0.8f);
         hit(TribeRack::SN8, 7, 0.45f);
         hit(TribeRack::SN8, 15, 0.45f);
-        hit(TribeRack::TOM, 10, 0.8f);
+        hit(TribeRack::K8, 10, 0.8f);
+        hit(TribeRack::K9, 0, 0.8f);
         hit(TribeRack::RIM, 3, 0.7f);
         hit(TribeRack::CB, 9, 0.7f);
         patternLength = 16;

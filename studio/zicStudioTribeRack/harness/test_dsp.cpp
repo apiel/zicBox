@@ -60,7 +60,7 @@ int main()
         panel.reset(pot);
     }
 
-    // a pot changes its row: Decay on the 808 cymbal makes it ring longer
+    // a pot changes its row: Decay on the 909 kick makes it ring longer
     auto energy = [&](int row, int from = 13000) {
         std::vector<float> b(44100), flush(44100);
         for (int k = 0; k < 8; ++k) rack.render(flush.data(), 44100); // let everything ring out first
@@ -71,11 +71,11 @@ int main()
         return e;
     };
     panel.set(29, 0.1f);
-    double shortCy = energy(TribeRack::CY);
+    double shortK9 = energy(TribeRack::K9, 0);
     panel.set(29, 0.9f);
-    double longCy = energy(TribeRack::CY);
-    std::cout << "  CY decay: short " << shortCy << " long " << longCy << std::endl;
-    assert(longCy > shortCy * 1.5);
+    double longK9 = energy(TribeRack::K9, 0);
+    std::cout << "  K9 decay: short " << shortK9 << " long " << longK9 << std::endl;
+    assert(longK9 > shortK9 * 1.5);
     panel.reset(29);
 
     // the shared hat pots move both hats

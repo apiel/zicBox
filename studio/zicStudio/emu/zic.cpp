@@ -1043,8 +1043,8 @@ static const char* rGN(int g) { return TribeRackPanel::group(g).name; }
 static const PageDef RACK_PAGES[4] = {
     { "SNARES", "808 snare  /  909 snare", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },
     { "CLAP & HATS", "909 clap  /  909 closed + open hat (CH chokes OH)", { 8, 9, 10, 11, 12, 13, 14, 15 }, 1 },
-    { "TOM & RIM", "808 tom / conga  /  808 rim / claves", { 16, 17, 18, 19, 20, 21, 22, 23 }, 2 },
-    { "COWBELL & CYMBAL", "808 cowbell  /  808 cymbal", { 24, 25, 26, 27, 28, 29, 30, 31 }, 3 },
+    { "808 KICK & RIM", "808 kick  /  808 rim / claves", { 16, 17, 18, 19, 20, 21, 22, 23 }, 2 },
+    { "COWBELL & 909 KICK", "808 cowbell  /  909 kick", { 24, 25, 26, 27, 28, 29, 30, 31 }, 3 },
 };
 static const PageDef FM4_PAGES[4] = {
     { "OPERATOR FM", "algorithm, ratios, harmonics, detune", { 0, 1, 2, 3, 4, 5, 6, 7 }, 0 },

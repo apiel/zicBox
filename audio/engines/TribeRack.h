@@ -8,7 +8,7 @@
  *
  * The DSP is the firmware's own C code, vendored unchanged in audio/engines/tribe/
  * (built as C, see the makefile of zicStudio): same circuit models, pot tables and
- * velocity law. No kick: zicStudio has the Kick engines for that.
+ * velocity law. The two kicks are the rack's own 808 / 909 bass drums.
  *
  *   row  drum              engine   pots
  *   0    SN8  snare        808      Tone, Snappy, Tune, Decay
@@ -16,10 +16,10 @@
  *   2    CP   clap         909      Tune, Tail, Drive, Level
  *   3    CH   closed hat   909      shared HAT: Tune, Level;  CH Decay
  *   4    OH   open hat     909      shared HAT: Tune, Level;  OH Decay   (CH chokes OH)
- *   5    TOM  hi tom/conga 808      Tune, Decay, Sound, Level
+ *   5    K8   808 kick      808      Tune, Decay, Level, Drive
  *   6    RIM  rim / clave  808      Tune, Decay, Sound, Level
  *   7    CB   cowbell      808      Tune, Decay, Level, Drive
- *   8    CY   cymbal       808      Tune, Decay, Level, Drive
+ *   8    K9   909 kick      909      Tune, Decay, Level, Drive
  *
  * The 32 pots are 8 groups of four (a knob row each). A pot is an integer 0..127
  * (0..1 for the Sound switches), exactly like the firmware's panel, so a saved
@@ -48,27 +48,27 @@ public:
     static constexpr int MAX_BLOCK = 256;
 
     /* the nine rows, in sequencer order */
-    enum Row { SN8, SN9, CP, CH, OH, TOM, RIM, CB, CY };
+    enum Row { SN8, SN9, CP, CH, OH, K8, RIM, CB, K9 };
     static const char* rowName(int r)
     {
-        static const char* n[ROWS] = { "SN8", "SN9", "CP", "CH", "OH", "TOM", "RIM", "CB", "CY" };
+        static const char* n[ROWS] = { "SN8", "SN9", "CP", "CH", "OH", "K8", "RIM", "CB", "K9" };
         return n[r];
     }
     /* pad captions: the engine the drum comes from, and what it is */
     static const char* rowEngine(int r)
     {
-        static const char* n[ROWS] = { "808", "909", "909", "909", "909", "808", "808", "808", "808" };
+        static const char* n[ROWS] = { "808", "909", "909", "909", "909", "808", "808", "808", "909" };
         return n[r];
     }
     static const char* rowWord(int r)
     {
-        static const char* n[ROWS] = { "SNARE", "SNARE", "CLAP", "CLOSED HAT", "OPEN HAT", "TOM / CONGA", "RIM / CLAVE", "COWBELL", "CYMBAL" };
+        static const char* n[ROWS] = { "SNARE", "SNARE", "CLAP", "CLOSED HAT", "OPEN HAT", "808 KICK", "RIM / CLAVE", "COWBELL", "909 KICK" };
         return n[r];
     }
     static const char* rowLong(int r)
     {
         static const char* n[ROWS] = { "808 SNARE", "909 SNARE", "909 CLAP", "909 CLOSED HAT", "909 OPEN HAT",
-            "808 HIGH TOM / CONGA", "808 RIM / CLAVE", "808 COWBELL", "808 CYMBAL" };
+            "808 KICK", "808 RIM / CLAVE", "808 COWBELL", "909 KICK" };
         return n[r];
     }
 
@@ -107,11 +107,11 @@ public:
             { "chDec", "CH Decay", 9, DR_CH, 0, -1 },
             { "ohDec", "OH Decay", 9, DR_OH, 0, -1 },
             { "hatLevel", "Hat Level", 9, DR_CH, 1, DR_OH },
-            // TOM: 808 high tom / conga (Level, Tune, Decay, Sound, ...)
-            { "tomTune", "Tune", 8, D8_HT, 1, -1 },
-            { "tomDec", "Decay", 8, D8_HT, 2, -1 },
-            { "tomSound", "Sound", 8, D8_HT, 3, -1 },
-            { "tomLevel", "Level", 8, D8_HT, 0, -1 },
+            // K8: 808 kick (Level, Tone, Decay, Tune, Attack, ...)
+            { "k8Tune", "Tune", 8, D8_BD, 3, -1 },
+            { "k8Dec", "Decay", 8, D8_BD, 2, -1 },
+            { "k8Level", "Level", 8, D8_BD, 0, -1 },
+            { "k8Drive", "Drive", 8, D8_BD, 5, -1 },
             // RIM: 808 rim shot / claves (Level, Tune, Decay, Sound, ...)
             { "rimTune", "Tune", 8, D8_RS, 1, -1 },
             { "rimDec", "Decay", 8, D8_RS, 2, -1 },
@@ -122,11 +122,11 @@ public:
             { "cbDec", "Decay", 8, D8_CB, 2, -1 },
             { "cbLevel", "Level", 8, D8_CB, 0, -1 },
             { "cbDrive", "Drive", 8, D8_CB, 3, -1 },
-            // CY: 808 cymbal (Level, Decay, Tune, Drive, ...)
-            { "cyTune", "Tune", 8, D8_CY, 2, -1 },
-            { "cyDec", "Decay", 8, D8_CY, 1, -1 },
-            { "cyLevel", "Level", 8, D8_CY, 0, -1 },
-            { "cyDrive", "Drive", 8, D8_CY, 3, -1 },
+            // K9: 909 kick (Tune, Attack, Decay, Level, ...)
+            { "k9Tune", "Tune", 9, DR_BD, 0, -1 },
+            { "k9Dec", "Decay", 9, DR_BD, 2, -1 },
+            { "k9Level", "Level", 9, DR_BD, 3, -1 },
+            { "k9Drive", "Drive", 9, DR_BD, 6, -1 },
         };
         return p[i];
     }
@@ -150,15 +150,28 @@ public:
         switch (i) {
         case 11: return 61;   // CP
         case 15: return 112;  // HAT (the open hat follows at hatOpenRatio of it)
-        case 19: return 115;  // TOM
+        case 18: return 100;  // K8 (808 kick)
         case 23: return 77;   // RIM
         case 26: return 60;   // CB
-        case 30: return 115;  // CY
+        case 30: return 100;  // K9 (909 kick)
         default: return 0;
         }
     }
     /* the open hat is a louder sample than the closed one: on the shared Level it sits lower */
     static constexpr float HAT_OPEN_RATIO = 0.56f;
+
+    /* The kicks sit at 58 Hz / 68 Hz, i.e. below what small speakers reproduce, so at the
+     * firmware's Drive = 0 they read as a silent thump. A little drive on the panel's Drive
+     * pot adds the harmonics that make them audible, and is also the knob the tekno kick
+     * wants. 0 = keep the firmware's default. */
+    static int driveDefault(int i)
+    {
+        switch (i) {
+        case 19: return 52;   // K8 (808 kick) Drive
+        case 31: return 44;   // K9 (909 kick) Drive
+        default: return 0;
+        }
+    }
 
     /* UI: a row's last hit (in samples of the rack's own clock) and how hard */
     uint64_t clock = 0;
@@ -180,6 +193,7 @@ public:
             q.label = p.label;
             q.value = d ? (float)d->def : 64.0f;
             if (int lv = levelDefault(i)) q.value = (float)lv;
+            if (int dv = driveDefault(i)) q.value = (float)dv;
             q.min = 0.0f;
             q.max = d ? (float)d->max : 127.0f;
             q.step = 1.0f;
@@ -207,10 +221,10 @@ public:
         case CP: drum909_trigger(&d9, DR_CP, vel); break;
         case CH: drum909_trigger(&d9, DR_CH, vel); break;
         case OH: drum909_trigger(&d9, DR_OH, vel); break;
-        case TOM: drum808_trigger(&d8, D8_HT, vel); break;
+        case K8: drum808_trigger(&d8, D8_BD, vel); break;
         case RIM: drum808_trigger(&d8, D8_RS, vel); break;
         case CB: drum808_trigger(&d8, D8_CB, vel); break;
-        case CY: drum808_trigger(&d8, D8_CY, vel); break;
+        case K9: drum909_trigger(&d9, DR_BD, vel); break;
         }
         hitAt[row] = clock;
         hitVel[row] = vel;

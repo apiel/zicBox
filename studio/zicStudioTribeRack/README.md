@@ -2,7 +2,7 @@
 
 A drum rack for zicStudio: nine drums from the FM-1 "TRIBE" firmware's TR-808
 (8W8) and TR-909 (9W9) engines, in one engine with 32 pots and its own 9-row
-sequencer. No kick: zicStudio has the Kick engines.
+sequencer. The two kicks are the rack's own 808 / 909 bass drums.
 
 | row | drum | engine | pots |
 |---|---|---|---|
@@ -11,14 +11,13 @@ sequencer. No kick: zicStudio has the Kick engines.
 | CP | clap | 909 | Tune, Tail, Drive, Level |
 | CH | closed hat | 909 (sampled) | Hat Tune, Hat Level (shared with OH), CH Decay |
 | OH | open hat | 909 (sampled) | Hat Tune, Hat Level (shared with CH), OH Decay |
-| TOM | high tom / conga | 808 | Tune, Decay, Sound, Level |
+| K8 | 808 kick | 808 | Tune, Decay, Level, Drive |
 | RIM | rim / claves | 808 | Tune, Decay, Sound, Level |
 | CB | cowbell | 808 | Tune, Decay, Level, Drive |
-| CY | cymbal | 808 | Tune, Decay, Level, Drive |
+| K9 | 909 kick | 909 | Tune, Decay, Level, Drive |
 
 The closed hat chokes the open hat. The pots are four cards of two knob rows
-(SNARES, CLAP & HATS, TOM & RIM, COWBELL & CYMBAL); `Sound` switches tom/conga
-and rim/claves.
+(SNARES, CLAP & HATS, KICK & RIM, COWBELL & KICK); `Sound` switches rim/claves.
 
 - `audio/engines/TribeRack.h` — the engine
 - `audio/engines/tribe/` — the firmware's drum DSP, vendored as is (C99, GPL-3.0;

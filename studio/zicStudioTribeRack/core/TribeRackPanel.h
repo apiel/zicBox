@@ -14,8 +14,8 @@
  *
  *   card 0  SNARES        0..3  808 snare       4..7   909 snare
  *   card 1  CLAP & HATS   8..11 909 clap        12..15 909 hats (shared tune + level)
- *   card 2  TOM & RIM     16..19 808 tom/conga  20..23 808 rim/clave
- *   card 3  COW & CYMBAL  24..27 808 cowbell    28..31 808 cymbal
+ *   card 2  KICK & RIM    16..19 808 kick       20..23 808 rim/clave
+ *   card 3  COW & KICK    24..27 808 cowbell    28..31 909 kick
  */
 
 #include <algorithm>
@@ -37,8 +37,8 @@ inline const Group& group(int g)
     static const Group groups[GROUPS] = {
         { 0, 4, "808 SNARE" },     { 4, 4, "909 SNARE" },
         { 8, 4, "909 CLAP" },      { 12, 4, "909 HATS" },
-        { 16, 4, "808 HI TOM" },      { 20, 4, "808 RIM" },
-        { 24, 4, "808 COWBELL" },  { 28, 4, "808 CYMBAL" },
+        { 16, 4, "808 KICK" },      { 20, 4, "808 RIM" },
+        { 24, 4, "808 COWBELL" },  { 28, 4, "909 KICK" },
     };
     return groups[g];
 }
@@ -47,7 +47,7 @@ inline const Group& group(int g)
 inline int rowOf(int pot)
 {
     static const int rows[8] = { TribeRack::SN8, TribeRack::SN9, TribeRack::CP, TribeRack::CH,
-        TribeRack::TOM, TribeRack::RIM, TribeRack::CB, TribeRack::CY };
+        TribeRack::K8, TribeRack::RIM, TribeRack::CB, TribeRack::K9 };
     return rows[pot / 4];
 }
 
@@ -61,10 +61,10 @@ inline const char* help(int pot)
         "909 snare: the snappy noise level", "909 snare: decay",
         "909 clap: pitch of the filter", "909 clap: tail length", "909 clap: drive into the saturator", "909 clap: level",
         "both 909 hats: pitch of the sample", "909 closed hat: decay", "909 open hat: decay", "both 909 hats: level",
-        "808 high tom / conga: pitch", "808 high tom / conga: decay", "tom or conga voice", "808 high tom / conga: level",
+        "808 kick: pitch", "808 kick: decay", "808 kick: level", "808 kick: drive (saturation)",
         "808 rim shot / claves: pitch", "808 rim shot / claves: decay", "rim shot or claves", "808 rim / claves: level",
         "808 cowbell: pitch", "808 cowbell: decay", "808 cowbell: level", "808 cowbell: drive",
-        "808 cymbal: pitch", "808 cymbal: decay", "808 cymbal: level", "808 cymbal: drive",
+        "909 kick: pitch", "909 kick: decay", "909 kick: level", "909 kick: drive (saturation)",
     };
     return h[pot];
 }
@@ -132,9 +132,7 @@ public:
         Param& p = param(pot);
         const char* k = p.key;
         int v = (int)std::lround(p.value);
-        if (!strcmp(k, "tomSound")) {
-            snprintf(buf, size, "%s", v ? "Conga" : "Tom");
-        } else if (!strcmp(k, "rimSound")) {
+        if (!strcmp(k, "rimSound")) {
             snprintf(buf, size, "%s", v ? "Clave" : "Rim");
         } else {
             snprintf(buf, size, "%.0f%%", norm(pot) * 100.0f);

@@ -120,7 +120,7 @@ Known limit: switching to a clip with another engine cuts the old engine's tail.
 - `16` / `32` — pattern length for Acid and Fm4
 - `CLEAR` — clear the whole pattern
 
-**TribeRack sequencer** — nine rows (SN8, SN9, CP, CH, OH, TOM, RIM, CB, CY), one
+**TribeRack sequencer** — nine rows (SN8, SN9, CP, CH, OH, K8, RIM, CB, K9), one
 drum each, all as long as the pattern (`16` / `32` / `64`, no polymeter)
 
 - click a cell — toggle a hit (you hear it); drag along a row to paint
