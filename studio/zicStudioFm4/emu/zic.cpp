@@ -157,6 +157,7 @@ int main()
     sf::RenderWindow window(sf::VideoMode((unsigned)EmuUi::W, (unsigned)EmuUi::H), "zicStudioFm4",
                             sf::Style::Close | sf::Style::Titlebar, settings);
     window.setFramerateLimit(60);
+    window.setKeyRepeatEnabled(false);
 
     if (winX >= 0 && winY >= 0) {
         window.setPosition(sf::Vector2i(winX, winY));
@@ -183,7 +184,7 @@ int main()
                 ui.mousePressed({ (float)ev.mouseButton.x, (float)ev.mouseButton.y }, ev.mouseButton.button,
                                 sf::Keyboard::isKeyPressed(sf::Keyboard::LShift));
             } else if (ev.type == sf::Event::MouseButtonReleased) {
-                ui.mouseReleased();
+                ui.mouseReleased(ev.mouseButton.button);
             } else if (ev.type == sf::Event::MouseMoved) {
                 ui.mouseMoved({ (float)ev.mouseMove.x, (float)ev.mouseMove.y }, sf::Keyboard::isKeyPressed(sf::Keyboard::LShift));
             } else if (ev.type == sf::Event::MouseWheelScrolled) {

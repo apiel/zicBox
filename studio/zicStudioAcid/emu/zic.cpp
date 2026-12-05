@@ -132,6 +132,7 @@ int main(int argc, char** argv)
     settings.antialiasingLevel = 4;
     sf::RenderWindow window(sf::VideoMode(EmuUi::W, EmuUi::H), "zicStudioAcid", sf::Style::Close | sf::Style::Titlebar, settings);
     window.setFramerateLimit(60);
+    window.setKeyRepeatEnabled(false);
 
     EmuUi ui(panel, seq, cap);
 
@@ -144,7 +145,7 @@ int main(int argc, char** argv)
             else if (ev.type == sf::Event::MouseButtonPressed) {
                 ui.mousePressed({ (float)ev.mouseButton.x, (float)ev.mouseButton.y }, ev.mouseButton.button, sf::Keyboard::isKeyPressed(sf::Keyboard::LShift));
             } else if (ev.type == sf::Event::MouseButtonReleased) {
-                ui.mouseReleased();
+                ui.mouseReleased(ev.mouseButton.button);
             } else if (ev.type == sf::Event::MouseMoved) {
                 ui.mouseMoved({ (float)ev.mouseMove.x, (float)ev.mouseMove.y }, sf::Keyboard::isKeyPressed(sf::Keyboard::LShift));
             } else if (ev.type == sf::Event::MouseWheelScrolled) {

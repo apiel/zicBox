@@ -1307,6 +1307,48 @@ public:
 
     void mouseReleased()
     {
+        if (seqMouseDown) {
+            Track& tr = *tracks[selectedTrack.load()];
+            if (seqMarquee) {
+                seqState[tr.index].edit = seqFirstSelected(tr);
+                seqDirty = true;
+            } else if (seqDragStep >= 0) {
+                if (!seqDragModeChosen) {
+                    // Plain click: select just this step and collapse a group.
+                    if (seqPressShift) {
+                        seqSnapshot(tr);
+                        withStep(tr, seqDragStep, [&](auto& s) { s.slide = !s.slide; });
+                    }
+                    seqClearSelection(tr);
+                    seqSel[tr.index][seqDragStep] = true;
+                    seqState[tr.index].edit = seqDragStep;
+                    SeqStepData d = seqGetStep(tr, seqDragStep);
+                    if (d.on) auditionNote.store(d.note);
+                    seqDirty = true;
+                }
+            } else {
+                // Add a step only if no step already occupies this column.
+                int idx = seqPressCol;
+                int L = seqPatternLen(tr);
+                if (idx >= 0 && idx < L && !seqColumnOccupied(tr, idx)) {
+                    seqSnapshot(tr);
+                    SeqStepData d { true, (uint8_t)seqPressNote, 0.85f, 0.8f, false, false };
+                    seqPutStep(tr, idx, d);
+                    seqClearSelection(tr);
+                    seqSel[tr.index][idx] = true;
+                    seqState[tr.index].edit = idx;
+                    auditionNote.store(seqPressNote);
+                    seqDirty = true;
+                }
+            }
+            seqMouseDown = false;
+            seqMarquee = false;
+            seqDragStep = -1;
+            seqDragMulti = false;
+            seqDragModeChosen = false;
+            seqDragResizing = false;
+            seqDragSel.clear();
+        }
         dragKind = DragNone;
         dragTrack = -1;
         dragPot = -1;
@@ -1324,6 +1366,43 @@ public:
     {
         mousePos = p;
         mouseInside = true;
+        if (seqMouseDown) {
+            int dx = p.x - seqPressPos.x, dy = p.y - seqPressPos.y;
+            if (seqDragStep >= 0) {
+                if (!seqDragModeChosen) {
+                    if (dx * dx + dy * dy <= 9) return;
+                    seqDragModeChosen = true;
+                    // single step: horizontal drag resizes its length, vertical
+                    // drag changes pitch. A multi-selection always moves.
+                    seqDragResizing = !seqDragMulti &&
+                        (seqPressNearRight || std::abs(dx) >= std::abs(dy));
+                }
+                Track& tr = *tracks[selectedTrack.load()];
+                if (seqDragResizing) {
+                    seqDragResize(tr, seqDragStep, (float)dx);
+                } else {
+                    int dCol = seqDragMulti ? (int)std::lround(dx / seqCellW) : 0;
+                    int dNote = (int)std::lround(-(float)dy / seqCellH);
+                    seqDragMove(tr, dCol, dNote);
+                }
+                return;
+            }
+            if (!seqMarquee) {
+                if (dx * dx + dy * dy > 64) {
+                    seqMarquee = true;
+                    seqMarqueeStart = seqPressPos;
+                    seqMarqueeCur = p;
+                }
+            } else {
+                seqMarqueeCur = p;
+            }
+            if (seqMarquee) {
+                Track& tr = *tracks[selectedTrack.load()];
+                seqUpdateMarquee(tr);
+                seqDirty = true;
+            }
+            return;
+        }
         if (!masterView.load() && engineMenuTrack < 0 && layout.cards.contains(p)) {
             int hp = knobAt(p);
             if (hp != hoverPot) { hoverPot = hp; panelDirty = true; }
@@ -1471,6 +1550,26 @@ private:
     bool seqPainting = false, seqPaintOn = false;
     int synthDragStep = -1, synthDragTrack = -1;
     bool synthDragLen = false, synthDragScroll = false, seqHScrollDrag = false, kickPitchDrag = false;
+
+    // synth sequencer selection / clipboard / undo-redo
+    struct SeqStepData { bool on; uint8_t note; float length; float velocity; bool accent; bool slide; };
+    struct SeqSnapshot { SeqStepData steps[ZIC_SEQ_STEPS]; };
+    bool seqSel[TRACK_COUNT][ZIC_SEQ_STEPS] = {};
+    std::vector<SeqSnapshot> seqUndoHist[TRACK_COUNT], seqRedoHist[TRACK_COUNT];
+    std::vector<std::pair<int, SeqStepData>> seqClipboard; // relative step -> note data
+    bool seqMouseDown = false, seqMarquee = false;
+    Point seqPressPos { 0, 0 }, seqMarqueeStart { 0, 0 }, seqMarqueeCur { 0, 0 };
+    int seqPressStep = -1, seqPressNote = 0, seqPressCol = 0;
+    bool seqPressShift = false;
+
+    // press-and-drag on a selected step: single selection resizes length,
+    // a multi-selection is moved as a block.
+    int seqDragStep = -1;
+    bool seqDragMulti = false, seqDragModeChosen = false, seqDragResizing = false;
+    bool seqDragUndoPushed = false, seqPressNearRight = false;
+    int seqDragDCol = 0, seqDragDNote = 0;
+    SeqSnapshot seqDragBase;
+    std::vector<int> seqDragSel;
 
     // master view
     Box masterPanelVolRect, masterPanelMeterRect;
@@ -3621,6 +3720,8 @@ private:
                     rfill(d, { nx, ny + nh - vh, nw, vh }, 3, tail ? alphaC(c, 110) : c);
                 }
                 if (edit == i) rstroke(d, { nx - 1, ny - 1, nw + 2, nh + 2 }, 4, Theme::text);
+                if (!tail && i < ZIC_SEQ_STEPS && seqSel[tr.index][i])
+                    rstroke(d, { nx - 2, ny - 2, nw + 4, nh + 4 }, 5, Theme::neon, 2);
                 if (tail && nw > 10) text(d, "<", nx + 5, ny + nh / 2 - 4, 8, Theme::bg, true, true);
                 if (!tail && s.slide && nw > 16) text(d, ">", nx + nw - 8, ny + nh / 2 - 4, 8, Theme::bg, true, true);
                 if (!tail && s.accent) rfill(d, { nx + nw - 6, ny + 3, 3, 3 }, 1, Color { 90, 40, 10, 255 });
@@ -3658,6 +3759,18 @@ private:
     void drawSeqOverlay(Draw& d)
     {
         Track& tr = *tracks[selectedTrack.load()];
+        if (seqMarquee) {
+            int gx0 = seqGridRectDraw.x, gy0 = seqGridRectDraw.y;
+            int gx1 = gx0 + seqGridRectDraw.w, gy1 = gy0 + seqGridRectDraw.h;
+            int x0 = std::clamp(std::min(seqMarqueeStart.x, seqMarqueeCur.x), gx0, gx1);
+            int y0 = std::clamp(std::min(seqMarqueeStart.y, seqMarqueeCur.y), gy0, gy1);
+            int x1 = std::clamp(std::max(seqMarqueeStart.x, seqMarqueeCur.x), gx0, gx1);
+            int y1 = std::clamp(std::max(seqMarqueeStart.y, seqMarqueeCur.y), gy0, gy1);
+            if (x1 > x0 && y1 > y0) {
+                fill(d, { x0, y0, x1 - x0, y1 - y0 }, alphaC(Theme::neon, 18));
+                rstroke(d, { x0, y0, x1 - x0, y1 - y0 }, 2, alphaC(Theme::neon, 200));
+            }
+        }
         if (tr.type == ENGINE_KICK) {
             int cur = tr.kickSeq->current.load();
             if (cur < 0 || cur >= Sequencer::STEPS) return;
@@ -3985,6 +4098,254 @@ private:
         return false;
     }
 
+    // ------------------------------------------- selection / clipboard / undo-redo
+    SeqStepData seqGetStep(Track& tr, int i) const
+    {
+        SeqStepData out { false, 60, 1.0f, 0.8f, false, false };
+        withStep(tr, i, [&](const auto& s) {
+            out.on = s.on; out.note = (uint8_t)s.note; out.length = s.length;
+            out.velocity = s.velocity; out.accent = s.accent; out.slide = s.slide;
+        });
+        return out;
+    }
+
+    void seqPutStep(Track& tr, int i, const SeqStepData& d)
+    {
+        withStep(tr, i, [&](auto& s) {
+            s.on = d.on; s.note = (uint8_t)d.note; s.length = d.length;
+            s.velocity = d.velocity; s.accent = d.accent; s.slide = d.slide;
+        });
+    }
+
+    SeqSnapshot seqCapture(Track& tr) const
+    {
+        SeqSnapshot snap {};
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) snap.steps[i] = seqGetStep(tr, i);
+        return snap;
+    }
+
+    void seqSnapshot(Track& tr)
+    {
+        if (tr.type != ENGINE_ACID && tr.type != ENGINE_FM4) return;
+        auto& u = seqUndoHist[tr.index];
+        u.push_back(seqCapture(tr));
+        if (u.size() > 100) u.erase(u.begin());
+        seqRedoHist[tr.index].clear();
+    }
+
+    void seqRestore(Track& tr, const SeqSnapshot& snap)
+    {
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) seqPutStep(tr, i, snap.steps[i]);
+        seqClearSelection(tr);
+        seqState[tr.index].edit = -1;
+        seqDirty = true;
+    }
+
+    void seqDoUndo(Track& tr)
+    {
+        auto& u = seqUndoHist[tr.index];
+        if (u.empty()) return;
+        auto& r = seqRedoHist[tr.index];
+        r.push_back(seqCapture(tr));
+        if (r.size() > 100) r.erase(r.begin());
+        SeqSnapshot snap = u.back();
+        u.pop_back();
+        seqRestore(tr, snap);
+    }
+
+    void seqDoRedo(Track& tr)
+    {
+        auto& r = seqRedoHist[tr.index];
+        if (r.empty()) return;
+        auto& u = seqUndoHist[tr.index];
+        u.push_back(seqCapture(tr));
+        if (u.size() > 100) u.erase(u.begin());
+        SeqSnapshot snap = r.back();
+        r.pop_back();
+        seqRestore(tr, snap);
+    }
+
+    void seqClearSelection(Track& tr)
+    {
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) seqSel[tr.index][i] = false;
+    }
+
+    bool seqAnySelected(Track& tr) const
+    {
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) if (seqSel[tr.index][i]) return true;
+        return false;
+    }
+
+    int seqFirstSelected(Track& tr) const
+    {
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) if (seqSel[tr.index][i]) return i;
+        return -1;
+    }
+
+    // Is a step already present at this absolute column (its own slot, or the
+    // body of a longer note that covers it)?
+    bool seqColumnOccupied(Track& tr, int col) const
+    {
+        int L = seqPatternLen(tr);
+        for (int i = 0; i < L; ++i) {
+            SeqStepData d = seqGetStep(tr, i);
+            if (!d.on) continue;
+            int span = std::max(1, (int)std::ceil(d.length));
+            if (col >= i && col < i + span) return true;
+        }
+        return false;
+    }
+
+    void seqUpdateMarquee(Track& tr)
+    {
+        seqClearSelection(tr);
+        int rows = seqRows, V = seqVisible(tr), start = seqStart(tr);
+        int base = seqState[tr.index].base;
+        float x0 = (float)std::min(seqMarqueeStart.x, seqMarqueeCur.x);
+        float x1 = (float)std::max(seqMarqueeStart.x, seqMarqueeCur.x);
+        float y0 = (float)std::min(seqMarqueeStart.y, seqMarqueeCur.y);
+        float y1 = (float)std::max(seqMarqueeStart.y, seqMarqueeCur.y);
+        int L = seqPatternLen(tr);
+        for (int i = 0; i < L; ++i) {
+            SeqStepData d = seqGetStep(tr, i);
+            if (!d.on) continue;
+            int off = (int)d.note - base;
+            if (off < 0 || off >= rows) continue;
+            float c0 = std::max(0.0f, (float)i - start);
+            float c1 = std::min((float)V, (float)i + d.length - start);
+            if (c1 <= c0) continue;
+            float nx = seqGridRectDraw.x + c0 * seqCellW;
+            float ny = seqGridRectDraw.y + (rows - 1 - off) * seqCellH;
+            float nw = (c1 - c0) * seqCellW;
+            if (nx < x1 && nx + nw > x0 && ny < y1 && ny + seqCellH > y0) seqSel[tr.index][i] = true;
+        }
+    }
+
+    void seqCopy(Track& tr)
+    {
+        seqClipboard.clear();
+        bool haveSel = seqAnySelected(tr);
+        int edit = seqState[tr.index].edit;
+        int L = seqPatternLen(tr);
+        if (!haveSel && (edit < 0 || edit >= L)) return;
+        int minCol = haveSel ? ZIC_SEQ_STEPS : edit;
+        if (haveSel) {
+            for (int i = 0; i < L; ++i) if (seqSel[tr.index][i]) minCol = std::min(minCol, i);
+        }
+        for (int i = 0; i < L; ++i) {
+            bool take = haveSel ? seqSel[tr.index][i] : (i == edit);
+            SeqStepData d = seqGetStep(tr, i);
+            if (!take || !d.on) continue;
+            seqClipboard.push_back({ i - minCol, d });
+        }
+    }
+
+    void seqPaste(Track& tr)
+    {
+        if (seqClipboard.empty() || (tr.type != ENGINE_ACID && tr.type != ENGINE_FM4)) return;
+        int L = seqPatternLen(tr);
+        auto fits = [&](int base) {
+            for (const auto& c : seqClipboard) {
+                int idx = base + c.first;
+                if (idx < 0 || idx >= L || seqColumnOccupied(tr, idx)) return false;
+            }
+            return true;
+        };
+        // Paste into the first free region, starting just after the selection
+        // so copying a group of steps duplicates it in the next free space.
+        int origin = seqStart(tr), lastSel = -1;
+        for (int i = 0; i < L; ++i) if (seqSel[tr.index][i]) lastSel = i;
+        if (lastSel >= 0) origin = (lastSel + 1) % L;
+        int base = -1;
+        for (int off = 0; off < L; ++off) {
+            int b = (origin + off) % L;
+            if (fits(b)) { base = b; break; }
+        }
+        if (base < 0) return;
+        seqSnapshot(tr);
+        seqClearSelection(tr);
+        int first = -1;
+        for (const auto& c : seqClipboard) {
+            int idx = base + c.first;
+            SeqStepData d = c.second;
+            d.on = true;
+            seqPutStep(tr, idx, d);
+            seqSel[tr.index][idx] = true;
+            if (first < 0) first = idx;
+        }
+        if (first >= 0) seqState[tr.index].edit = first;
+        seqDirty = true;
+    }
+
+    int seqSelectedCount(Track& tr) const
+    {
+        int n = 0;
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) if (seqSel[tr.index][i]) ++n;
+        return n;
+    }
+
+    void seqDragUndoOnce(Track& tr)
+    {
+        if (seqDragUndoPushed) return;
+        seqSnapshot(tr);
+        seqDragUndoPushed = true;
+    }
+
+    // Move every selected step by dCol columns and dNote semitones. Refuse the
+    // whole move if a destination leaves the pattern or lands on an unselected
+    // step, so a block never destroys other notes.
+    void seqDragMove(Track& tr, int dCol, int dNote)
+    {
+        if (dCol == seqDragDCol && dNote == seqDragDNote && seqDragUndoPushed) return;
+        int L = seqPatternLen(tr);
+        bool inSel[ZIC_SEQ_STEPS] = {};
+        for (int i : seqDragSel) if (i >= 0 && i < ZIC_SEQ_STEPS) inSel[i] = true;
+        for (int i : seqDragSel) {
+            const SeqStepData& b = seqDragBase.steps[i];
+            if (!b.on) continue;
+            int ni = i + dCol;
+            int nn = (int)b.note + dNote;
+            if (ni < 0 || ni >= L || nn < 0 || nn > 127) return;
+            if (!inSel[ni] && seqDragBase.steps[ni].on) return;
+        }
+        if (!seqDragUndoPushed && dCol == 0 && dNote == 0) return;
+        seqDragUndoOnce(tr);
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) seqPutStep(tr, i, seqDragBase.steps[i]);
+        for (int i : seqDragSel) {
+            SeqStepData d = seqGetStep(tr, i);
+            d.on = false;
+            seqPutStep(tr, i, d);
+        }
+        seqClearSelection(tr);
+        for (int i : seqDragSel) {
+            SeqStepData d = seqDragBase.steps[i];
+            if (!d.on) continue;
+            int ni = i + dCol;
+            d.note = (uint8_t)std::clamp((int)d.note + dNote, 0, 127);
+            seqPutStep(tr, ni, d);
+            seqSel[tr.index][ni] = true;
+        }
+        seqDragDCol = dCol;
+        seqDragDNote = dNote;
+        if (!seqDragSel.empty())
+            seqState[tr.index].edit = std::clamp(seqDragSel.front() + dCol, 0, L - 1);
+        seqDirty = true;
+    }
+
+    void seqDragResize(Track& tr, int i, float dx)
+    {
+        if (i < 0 || i >= seqPatternLen(tr)) return;
+        SeqStepData base = seqDragBase.steps[i];
+        if (!base.on) return;
+        float len = std::clamp(base.length + dx / seqCellW, 0.1f, seqMaxLen(tr));
+        SeqStepData cur = seqGetStep(tr, i);
+        if (std::fabs(cur.length - len) < 0.0005f) return;
+        seqDragUndoOnce(tr);
+        cur.length = len;
+        seqPutStep(tr, i, cur);
+        seqDirty = true;
+    }
+
     void seqPressed(Point p, sf::Mouse::Button button, bool shift)
     {
         Track& tr = *tracks[selectedTrack.load()];
@@ -4000,6 +4361,8 @@ private:
             if (seqHScrollRect.contains(p)) { seqHScrollDrag = true; seqMoved(p, false); return; }
         }
         if (seqClear.contains(p)) {
+            seqSnapshot(tr);
+            seqClearSelection(tr);
             if (tr.type == ENGINE_KICK) { for (auto& s : tr.kickSeq->steps) s.on = false; }
             else if (tr.type == ENGINE_ACID) { for (auto& s : tr.acidSeq->steps) s.on = false; }
             else { for (auto& s : tr.fm4Seq->steps) s.on = false; }
@@ -4023,6 +4386,7 @@ private:
             float d = shift ? -1.0f : 1.0f;
             for (int i = 0; i < 5; ++i) {
                 if (!stripRect[i].contains(p)) continue;
+                seqSnapshot(tr);
                 if (tr.type == ENGINE_KICK) {
                     if (i == 0) {
                         auto& s = tr.kickSeq->steps[edit];
@@ -4076,6 +4440,8 @@ private:
         if (button == sf::Mouse::Button::Right) {
             int found = 0;
             if (synthNoteUnder(p, found)) {
+                seqSnapshot(tr);
+                seqSel[tr.index][found] = false;
                 auto del = [&](auto& steps) {
                     auto& s = steps[found];
                     if (shift) s.accent = !s.accent;
@@ -4087,37 +4453,42 @@ private:
             seqDirty = true;
             return;
         }
-        // left button
+        // left button: defer adding to release, but a press on a step starts a
+        // resize (single selection) or a block move (multi selection).
         int found = 0;
-        if (synthNoteUnder(p, found)) {
-            bool toggled = false;
-            withStep(tr, found, [&](auto& s) {
-                if (shift) { s.slide = !s.slide; toggled = true; return; }
-                st.edit = found;
-                synthDragStep = found;
-                synthDragTrack = tr.index;
-                float rightX = seqGridRectDraw.x + (found - seqStart(tr) + s.length) * seqCellW;
-                synthDragLen = std::fabs(p.x - rightX) < 12.0f && found + s.length <= seqPatternLen(tr);
-                if (!synthDragLen) auditionNote.store(s.note);
-            });
-            if (toggled) { seqDirty = true; return; }
-        } else {
-            int idx = seqStart(tr) + (int)((p.x - seqGridRectDraw.x) / seqCellW);
-            if (idx >= 0 && idx < seqPatternLen(tr)) {
-                withStep(tr, idx, [&](auto& s) {
-                    s.on = true;
-                    s.note = (uint8_t)noteOut;
-                    s.length = 0.85f;
-                    s.velocity = 0.8f;
-                });
-                st.edit = idx;
-                synthDragStep = idx;
-                synthDragTrack = tr.index;
-                synthDragLen = false;
-                auditionNote.store(noteOut);
+        bool onStep = synthNoteUnder(p, found);
+        seqPressStep = onStep ? found : -1;
+        seqPressPos = p;
+        seqPressShift = shift;
+        seqPressNote = noteOut;
+        seqPressCol = seqStart(tr) + (int)((p.x - seqGridRectDraw.x) / seqCellW);
+        seqMouseDown = true;
+        seqMarquee = false;
+        seqDragStep = -1;
+        seqDragMulti = false;
+        seqDragModeChosen = false;
+        seqDragResizing = false;
+        seqDragUndoPushed = false;
+        seqDragDCol = seqDragDNote = 0;
+        seqDragSel.clear();
+        seqPressNearRight = false;
+        if (onStep) {
+            if (!seqSel[tr.index][found]) {
+                seqClearSelection(tr);
+                seqSel[tr.index][found] = true;
             }
+            seqState[tr.index].edit = found;
+            seqDragStep = found;
+            seqDragBase = seqCapture(tr);
+            for (int i = 0; i < ZIC_SEQ_STEPS; ++i)
+                if (seqSel[tr.index][i]) seqDragSel.push_back(i);
+            seqDragMulti = seqDragSel.size() > 1;
+            SeqStepData b = seqGetStep(tr, found);
+            float rightX = seqGridRectDraw.x + (found - seqStart(tr) + b.length) * seqCellW;
+            seqPressNearRight = std::fabs(p.x - rightX) < 12.0f;
+            seqDirty = true;
         }
-        seqDirty = true;
+        return;
     }
 
     void seqPaint(Point p)
@@ -4205,6 +4576,7 @@ private:
         if (editOk) {
             for (int i = 0; i < 5; ++i) {
                 if (!stripRect[i].contains(p)) continue;
+                seqSnapshot(tr);
                 if (tr.type == ENGINE_KICK) {
                     if (i == 0) {
                         auto& s = tr.kickSeq->steps[st.edit];
@@ -4250,6 +4622,7 @@ private:
         if (!seqGridRectDraw.contains(p)) return;
         int found = 0;
         if (synthNoteUnder(p, found)) {
+            seqSnapshot(tr);
             st.edit = found;
             withStep(tr, found, [&](auto& s) {
                 if (alt) s.slide = !s.slide;
@@ -4269,12 +4642,24 @@ private:
         SeqState& st = seqState[tr.index];
         if (tr.type == ENGINE_RACK) { rackKey(k); return; }
         if (tr.type == ENGINE_KICK) return;
+
+        bool ctrl = sf::Keyboard::isKeyPressed(sf::Keyboard::Key::LControl) || sf::Keyboard::isKeyPressed(sf::Keyboard::Key::RControl);
+        if (ctrl) {
+            bool shiftK = sf::Keyboard::isKeyPressed(sf::Keyboard::Key::LShift) || sf::Keyboard::isKeyPressed(sf::Keyboard::Key::RShift);
+            if (k == sf::Keyboard::Key::Z) { if (shiftK) seqDoRedo(tr); else seqDoUndo(tr); return; }
+            if (k == sf::Keyboard::Key::C) { seqCopy(tr); return; }
+            if (k == sf::Keyboard::Key::V) { seqPaste(tr); return; }
+        }
+
         if (k == sf::Keyboard::Key::Tab) {
             st.scroll = (st.scroll == 0) ? seqMaxScroll(tr) : 0;
             seqDirty = true;
             return;
         }
         if (st.edit < 0 || st.edit >= seqPatternLen(tr)) return;
+        if (k == sf::Keyboard::Key::Up || k == sf::Keyboard::Key::Down ||
+            k == sf::Keyboard::Key::Left || k == sf::Keyboard::Key::Right)
+            seqSnapshot(tr);
         withStep(tr, st.edit, [&](auto& s) {
             if (k == sf::Keyboard::Key::Up) { s.note = (uint8_t)std::clamp((int)s.note + 1, 0, 127); auditionNote.store(s.note); }
             else if (k == sf::Keyboard::Key::Down) { s.note = (uint8_t)std::clamp((int)s.note - 1, 0, 127); auditionNote.store(s.note); }

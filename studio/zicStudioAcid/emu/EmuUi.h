@@ -120,12 +120,23 @@ public:
     float dragY = 0.0f, dragStart = 0.0f;
 
     // Piano roll interaction (zic23 model)
-    int dragStepIdx = -1;
     int lastStepEdit = -1;
-    bool draggingLen = false;
     int baseMidiNote = 24;      // C1 bottom
     int visibleSemitones = 25;  // 2 octaves (C1 to C3)
     int stepPage = 0;           // 0: steps 0..15, 1: steps 16..31
+
+    // Marquee selection + clipboard + undo/redo
+    bool selected[AcidSequencer::STEPS] = {};
+    bool mouseDownInGrid = false;
+    bool marqueeActive = false;
+    bool pressShift = false;
+    sf::Vector2f pressPos, marqueeStart, marqueeCurrent;
+    int pressCol = 0, pressNote = 36, pressFound = -1;
+    struct ClipStep { int relCol; AcidStep step; };
+    std::vector<ClipStep> clipboard;
+    struct Snapshot { AcidStep steps[AcidSequencer::STEPS]; };
+    std::vector<Snapshot> undoStack, redoStack;
+    static constexpr size_t UNDO_MAX = 100;
 
     // Vertical scrollbar for piano roll pitch range
     float scrollY = 0.0f;       // 0.0 = top, 1.0 = bottom
@@ -295,67 +306,35 @@ public:
             if (lastStepEdit >= 0 && lastStepEdit < AcidSequencer::STEPS) {
                 AcidStep& st = seq.steps[lastStepEdit];
                 if (editSlideRect.contains(p)) {
+                    snapshot();
                     st.slide = !st.slide;
                     return;
                 }
                 if (editAccentRect.contains(p)) {
+                    snapshot();
                     st.accent = !st.accent;
                     return;
                 }
             }
 
-            // Piano roll click
+            // Piano roll press: defer the click action to release so a
+            // press+move can start a marquee selection. Nothing is added or
+            // moved on press.
             sf::FloatRect grid = pianoGridRect();
             if (grid.contains(p)) {
                 float cellW = grid.width / 16.0f;
                 float cellH = grid.height / (float)visibleSemitones;
                 int col = std::clamp((int)((p.x - grid.left) / cellW), 0, 15);
-                int stepIdx = (stepPage * 16) + col;
                 int noteFromBottom = (int)((grid.top + grid.height - p.y) / cellH);
                 int clickedNote = std::clamp(baseMidiNote + noteFromBottom, 0, 127);
 
-                // Check if clicking on an existing note
-                int found = -1;
-                for (int s = 0; s < AcidSequencer::STEPS; ++s) {
-                    const AcidStep& st = seq.steps[s];
-                    if (st.on && st.note == clickedNote) {
-                        float sStart = (float)(s % 16);
-                        float sEnd = sStart + st.length;
-                        float clickCol = (p.x - grid.left) / cellW;
-                        if ((s / 16 == stepPage) && clickCol >= sStart && clickCol < sEnd) {
-                            found = s;
-                            break;
-                        }
-                    }
-                }
-
-                if (found != -1) {
-                    if (shift) {
-                        // Shift+click: toggle slide
-                        seq.steps[found].slide = !seq.steps[found].slide;
-                    } else {
-                        dragStepIdx = found;
-                        lastStepEdit = found;
-                        // Check if clicking near right edge -> drag length
-                        float noteRightX = grid.left + (found % 16 + seq.steps[found].length) * cellW;
-                        if (std::abs(p.x - noteRightX) < 14.0f) {
-                            draggingLen = true;
-                        } else {
-                            draggingLen = false;
-                            auditionNote.store(seq.steps[found].note);
-                        }
-                    }
-                } else {
-                    // Create note
-                    seq.steps[stepIdx].on = true;
-                    seq.steps[stepIdx].note = clickedNote;
-                    seq.steps[stepIdx].length = 0.85f;
-                    seq.steps[stepIdx].velocity = 0.8f;
-                    dragStepIdx = stepIdx;
-                    lastStepEdit = stepIdx;
-                    draggingLen = false;
-                    auditionNote.store(clickedNote);
-                }
+                pressPos = p;
+                pressShift = shift;
+                pressCol = col;
+                pressNote = clickedNote;
+                pressFound = findStepAt(col, clickedNote);
+                mouseDownInGrid = true;
+                marqueeActive = false;
                 return;
             }
         } else if (button == sf::Mouse::Right) {
@@ -373,26 +352,20 @@ public:
                 float cellW = grid.width / 16.0f;
                 float cellH = grid.height / (float)visibleSemitones;
                 int col = std::clamp((int)((p.x - grid.left) / cellW), 0, 15);
-                int stepIdx = (stepPage * 16) + col;
                 int noteFromBottom = (int)((grid.top + grid.height - p.y) / cellH);
                 int clickedNote = std::clamp(baseMidiNote + noteFromBottom, 0, 127);
-
-                for (int s = 0; s < AcidSequencer::STEPS; ++s) {
-                    AcidStep& st = seq.steps[s];
-                    if (st.on && st.note == clickedNote) {
-                        float sStart = (float)(s % 16);
-                        float sEnd = sStart + st.length;
-                        float clickCol = (p.x - grid.left) / cellW;
-                        if ((s / 16 == stepPage) && clickCol >= sStart && clickCol < sEnd) {
-                            if (shift) {
-                                st.accent = !st.accent;
-                            } else {
-                                st.on = false; // Delete note!
-                                if (lastStepEdit == s) lastStepEdit = -1;
-                            }
-                            return;
-                        }
+                int found = findStepAt(col, clickedNote);
+                if (found != -1) {
+                    AcidStep& st = seq.steps[found];
+                    snapshot();
+                    if (shift) {
+                        st.accent = !st.accent;
+                    } else {
+                        st.on = false; // Delete note!
+                        selected[found] = false;
+                        if (lastStepEdit == found) lastStepEdit = -1;
                     }
+                    return;
                 }
             }
         }
@@ -401,9 +374,43 @@ public:
     void mouseReleased(sf::Mouse::Button button = sf::Mouse::Left)
     {
         if (button == sf::Mouse::Left) {
+            if (mouseDownInGrid) {
+                std::lock_guard<std::mutex> lock(audioMutex);
+                if (!marqueeActive) {
+                    if (pressFound != -1) {
+                        // Select the existing step (no move). Shift toggles slide.
+                        if (pressShift) {
+                            snapshot();
+                            seq.steps[pressFound].slide = !seq.steps[pressFound].slide;
+                        }
+                        clearSelection();
+                        selected[pressFound] = true;
+                        lastStepEdit = pressFound;
+                        if (seq.steps[pressFound].on) auditionNote.store(seq.steps[pressFound].note);
+                    } else {
+                        // Add a step only if no step already occupies this column.
+                        int idx = stepPage * 16 + pressCol;
+                        if (!seq.steps[idx].on && findStepAt(pressCol, pressNote) == -1) {
+                            snapshot();
+                            seq.steps[idx] = AcidStep();
+                            seq.steps[idx].on = true;
+                            seq.steps[idx].note = (uint8_t)pressNote;
+                            seq.steps[idx].length = 0.85f;
+                            seq.steps[idx].velocity = 0.8f;
+                            lastStepEdit = idx;
+                            clearSelection();
+                            selected[idx] = true;
+                            auditionNote.store(pressNote);
+                        }
+                    }
+                } else {
+                    // Marquee finished: make the first selected step the active edit.
+                    lastStepEdit = firstSelected();
+                }
+                mouseDownInGrid = false;
+                marqueeActive = false;
+            }
             dragging = -1;
-            dragStepIdx = -1;
-            draggingLen = false;
             draggingScroll = false;
         }
     }
@@ -438,26 +445,19 @@ public:
             panel.set(dragging, dragStart + dy * speed);
         }
 
-        if (dragStepIdx >= 0 && dragStepIdx < AcidSequencer::STEPS) {
-            AcidStep& st = seq.steps[dragStepIdx];
-            sf::FloatRect grid = pianoGridRect();
-            float cellW = grid.width / 16.0f;
-            float cellH = grid.height / (float)visibleSemitones;
-
-            if (draggingLen) {
-                // Adjust note length horizontally only
-                float stepLeftX = grid.left + (dragStepIdx % 16) * cellW;
-                float currentLen = (p.x - stepLeftX) / cellW;
-                st.length = std::clamp(currentLen, 0.2f, 8.0f);
-            } else {
-                // Drag note pitch vertically only (no length change)
-                int noteFromBottom = (int)((grid.top + grid.height - p.y) / cellH);
-                int newNote = std::clamp(baseMidiNote + noteFromBottom, 0, 127);
-                if (st.note != newNote) {
-                    st.note = newNote;
-                    auditionNote.store(newNote);
+        if (mouseDownInGrid) {
+            if (!marqueeActive) {
+                float dx = p.x - pressPos.x, dy = p.y - pressPos.y;
+                if (dx * dx + dy * dy > 8.0f * 8.0f) {
+                    marqueeActive = true;
+                    marqueeStart = pressPos;
+                    marqueeCurrent = p;
                 }
+            } else {
+                marqueeCurrent = p;
             }
+            if (marqueeActive) updateMarqueeSelection();
+            return;
         }
     }
 
@@ -485,15 +485,18 @@ public:
         if (lastStepEdit >= 0 && lastStepEdit < AcidSequencer::STEPS) {
             AcidStep& st = seq.steps[lastStepEdit];
             if (editNoteRect.contains(p)) {
+                snapshot();
                 st.note = (uint8_t)std::clamp((int)st.note + (delta > 0 ? 1 : -1) * (shift ? 12 : 1), 0, 127);
                 auditionNote.store(st.note);
                 return;
             }
             if (editLenRect.contains(p)) {
+                snapshot();
                 st.length = std::clamp(st.length + (delta > 0 ? 0.1f : -0.1f), 0.1f, 8.0f);
                 return;
             }
             if (editVeloRect.contains(p)) {
+                snapshot();
                 st.velocity = std::clamp(st.velocity + (delta > 0 ? 0.05f : -0.05f), 0.05f, 1.0f);
                 return;
             }
@@ -527,6 +530,7 @@ public:
                     float sStart = (float)(s % 16);
                     float sEnd = sStart + st.length;
                     if ((s / 16 == stepPage) && mouseCol >= sStart && mouseCol < sEnd) {
+                        snapshot();
                         lastStepEdit = s;
                         if (alt) {
                             st.slide = !st.slide;
@@ -553,10 +557,17 @@ public:
 
     void keyPressed(sf::Keyboard::Key key)
     {
+        bool ctrl = sf::Keyboard::isKeyPressed(sf::Keyboard::LControl) || sf::Keyboard::isKeyPressed(sf::Keyboard::RControl);
+        bool shift = sf::Keyboard::isKeyPressed(sf::Keyboard::LShift) || sf::Keyboard::isKeyPressed(sf::Keyboard::RShift);
+        if (ctrl && key == sf::Keyboard::Z) { if (shift) redo(); else undo(); return; }
+        if (ctrl && key == sf::Keyboard::C) { copySelection(); return; }
+        if (ctrl && key == sf::Keyboard::V) { pasteClipboard(); return; }
+
         if (key == sf::Keyboard::Space) {
             seq.toggle();
         } else if (key == sf::Keyboard::Tab) {
             stepPage = 1 - stepPage;
+            clearSelection();
         } else if (key == sf::Keyboard::D) {
             randomize();
         } else if (key >= sf::Keyboard::Num1 && key <= sf::Keyboard::Num6) {
@@ -564,14 +575,18 @@ public:
         } else if (lastStepEdit >= 0 && lastStepEdit < AcidSequencer::STEPS) {
             AcidStep& st = seq.steps[lastStepEdit];
             if (key == sf::Keyboard::Up) {
+                snapshot();
                 st.note = (uint8_t)std::clamp((int)st.note + 1, 0, 127);
                 auditionNote.store(st.note);
             } else if (key == sf::Keyboard::Down) {
+                snapshot();
                 st.note = (uint8_t)std::clamp((int)st.note - 1, 0, 127);
                 auditionNote.store(st.note);
             } else if (key == sf::Keyboard::Left) {
+                snapshot();
                 st.length = std::clamp(st.length - 0.1f, 0.1f, 8.0f);
             } else if (key == sf::Keyboard::Right) {
+                snapshot();
                 st.length = std::clamp(st.length + 0.1f, 0.1f, 8.0f);
             }
         }
@@ -651,6 +666,151 @@ public:
 
 private:
     enum Align { LEFT, CENTER, RIGHT };
+
+    // --------------------------------------------------- selection / clipboard / undo
+    Snapshot captureState() const
+    {
+        Snapshot s;
+        for (int i = 0; i < AcidSequencer::STEPS; ++i) s.steps[i] = seq.steps[i];
+        return s;
+    }
+
+    void snapshot()
+    {
+        undoStack.push_back(captureState());
+        if (undoStack.size() > UNDO_MAX) undoStack.erase(undoStack.begin());
+        redoStack.clear();
+    }
+
+    void restoreState(const Snapshot& s)
+    {
+        for (int i = 0; i < AcidSequencer::STEPS; ++i) seq.steps[i] = s.steps[i];
+        clearSelection();
+        lastStepEdit = -1;
+    }
+
+    void undo()
+    {
+        if (undoStack.empty()) return;
+        redoStack.push_back(captureState());
+        if (redoStack.size() > UNDO_MAX) redoStack.erase(redoStack.begin());
+        Snapshot s = undoStack.back();
+        undoStack.pop_back();
+        restoreState(s);
+    }
+
+    void redo()
+    {
+        if (redoStack.empty()) return;
+        undoStack.push_back(captureState());
+        if (undoStack.size() > UNDO_MAX) undoStack.erase(undoStack.begin());
+        Snapshot s = redoStack.back();
+        redoStack.pop_back();
+        restoreState(s);
+    }
+
+    void clearSelection()
+    {
+        for (int i = 0; i < AcidSequencer::STEPS; ++i) selected[i] = false;
+    }
+
+    bool anySelected() const
+    {
+        for (int i = 0; i < AcidSequencer::STEPS; ++i) if (selected[i]) return true;
+        return false;
+    }
+
+    int firstSelected() const
+    {
+        for (int i = 0; i < AcidSequencer::STEPS; ++i) if (selected[i]) return i;
+        return -1;
+    }
+
+    // Step whose column span covers col on the current page, at the given note.
+    int findStepAt(int col, int note) const
+    {
+        for (int s = 0; s < AcidSequencer::STEPS; ++s) {
+            const AcidStep& st = seq.steps[s];
+            if (!st.on || st.note != note) continue;
+            if (s / 16 != stepPage) continue;
+            float sStart = (float)(s % 16);
+            float sEnd = sStart + st.length;
+            if (col >= sStart && col < sEnd) return s;
+        }
+        return -1;
+    }
+
+    void updateMarqueeSelection()
+    {
+        clearSelection();
+        sf::FloatRect grid = pianoGridRect();
+        float cellW = grid.width / 16.0f;
+        float cellH = grid.height / (float)visibleSemitones;
+        float x0 = std::min(marqueeStart.x, marqueeCurrent.x);
+        float x1 = std::max(marqueeStart.x, marqueeCurrent.x);
+        float y0 = std::min(marqueeStart.y, marqueeCurrent.y);
+        float y1 = std::max(marqueeStart.y, marqueeCurrent.y);
+        for (int s = 0; s < AcidSequencer::STEPS; ++s) {
+            const AcidStep& st = seq.steps[s];
+            if (!st.on || s / 16 != stepPage) continue;
+            int noteIdx = st.note - baseMidiNote;
+            if (noteIdx < 0 || noteIdx >= visibleSemitones) continue;
+            float sx = grid.left + (s % 16) * cellW;
+            float sy = grid.top + grid.height - (noteIdx + 1) * cellH;
+            float sw = std::max(cellW, st.length * cellW);
+            if (sx < x1 && sx + sw > x0 && sy < y1 && sy + cellH > y0) selected[s] = true;
+        }
+    }
+
+    void copySelection()
+    {
+        clipboard.clear();
+        bool haveSel = anySelected();
+        if (!haveSel && (lastStepEdit < 0 || lastStepEdit >= AcidSequencer::STEPS)) return;
+        int minCol = 16;
+        if (haveSel) {
+            for (int s = 0; s < AcidSequencer::STEPS; ++s)
+                if (selected[s]) minCol = std::min(minCol, s % 16);
+        } else {
+            minCol = lastStepEdit % 16;
+        }
+        for (int s = 0; s < AcidSequencer::STEPS; ++s) {
+            bool take = haveSel ? selected[s] : (s == lastStepEdit);
+            if (!take || !seq.steps[s].on) continue;
+            ClipStep cs;
+            cs.relCol = (s % 16) - minCol;
+            cs.step = seq.steps[s];
+            clipboard.push_back(cs);
+        }
+    }
+
+    void pasteClipboard()
+    {
+        if (clipboard.empty()) return;
+        int base = stepPage * 16;
+        auto freeAt = [&](int col, int note) {
+            int idx = base + col;
+            if (idx < 0 || idx >= AcidSequencer::STEPS) return false;
+            if (seq.steps[idx].on) return false;
+            return findStepAt(col, note) == -1;
+        };
+        bool can = false;
+        for (const auto& cs : clipboard) {
+            if (cs.relCol >= 0 && cs.relCol <= 15 && freeAt(cs.relCol, cs.step.note)) { can = true; break; }
+        }
+        if (!can) return;
+        snapshot();
+        for (const auto& cs : clipboard) {
+            int col = cs.relCol;
+            if (col < 0 || col > 15) continue;
+            if (!freeAt(col, cs.step.note)) continue;
+            int idx = base + col;
+            seq.steps[idx] = cs.step;
+            seq.steps[idx].on = true;
+        }
+        clearSelection();
+        lastStepEdit = -1;
+    }
 
     static sf::Color alpha(sf::Color c, int a) { return sf::Color(c.r, c.g, c.b, (sf::Uint8)std::clamp(a, 0, 255)); }
     static sf::Color mix(sf::Color a, sf::Color b, float t)
@@ -1016,7 +1176,7 @@ private:
             rrect(t, editAccentRect, 6.0f, s.accent ? Theme::accentNote : Theme::cell, Theme::cardLine);
             label(t, "ACCENT", editAccentRect.left + 29.0f, editAccentRect.top + 11.0f, 8, s.accent ? sf::Color(14, 14, 18) : Theme::muted, CENTER, true);
         } else {
-            label(t, "Click to place note · Drag note for pitch & length · Wheel adjusts velocity · Shift+Click slide · Right-click delete",
+            label(t, "Click to add note · Drag to select · Wheel velocity · Shift+Click slide · Right-click delete · Ctrl+C/V copy · Ctrl+Z undo",
                   pr.left + 320.0f, pr.top + 18.0f, 9, Theme::faint, LEFT, false, 0.8f);
         }
 
@@ -1114,12 +1274,28 @@ private:
             rrect(t, { nX, nY + offsetH, nW, veloH }, 3.0f, themeColor);
 
             // Note outline
-            bool isSelected = (lastStepEdit == s);
-            rrect(t, { nX, nY, nW, totalH }, 3.0f, sf::Color::Transparent, isSelected ? sf::Color::White : alpha(themeColor, 180));
+            bool isEdit = (lastStepEdit == s);
+            rrect(t, { nX, nY, nW, totalH }, 3.0f, sf::Color::Transparent, isEdit ? sf::Color::White : alpha(themeColor, 180));
+
+            // Selection highlight (marquee / ctrl+c target)
+            if (selected[s]) {
+                rrect(t, { nX - 2.0f, nY - 2.0f, nW + 4.0f, totalH + 4.0f }, 5.0f, sf::Color::Transparent, Theme::acidNeon);
+            }
 
             // Slide arrow indicator
             if (step.slide && nW > 18.0f) {
                 label(t, ">", nX + nW - 8.0f, nY + totalH * 0.5f, 9, sf::Color(14, 14, 18), CENTER, true);
+            }
+        }
+
+        // Marquee selection rectangle
+        if (marqueeActive) {
+            float x0 = std::max(grid.left, std::min(marqueeStart.x, marqueeCurrent.x));
+            float y0 = std::max(grid.top, std::min(marqueeStart.y, marqueeCurrent.y));
+            float x1 = std::min(grid.left + grid.width, std::max(marqueeStart.x, marqueeCurrent.x));
+            float y1 = std::min(grid.top + grid.height, std::max(marqueeStart.y, marqueeCurrent.y));
+            if (x1 > x0 && y1 > y0) {
+                rrect(t, { x0, y0, x1 - x0, y1 - y0 }, 4.0f, sf::Color(230, 255, 40, 30), sf::Color(230, 255, 40, 160));
             }
         }
 
