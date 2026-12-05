@@ -4389,6 +4389,33 @@ private:
         seqDirty = true;
     }
 
+    // Delete every selected step (or the last edited step if nothing is
+    // selected). One undo entry covers the whole deletion.
+    void seqDeleteSelected(Track& tr)
+    {
+        int L = seqPatternLen(tr);
+        std::vector<int> targets;
+        for (int i = 0; i < L; ++i)
+            if (seqSel[tr.index][i]) targets.push_back(i);
+        if (targets.empty()) {
+            int e = seqState[tr.index].edit;
+            if (e >= 0 && e < L) targets.push_back(e);
+        }
+        bool any = false;
+        for (int i : targets)
+            if (seqGetStep(tr, i).on) { any = true; break; }
+        if (!any) return;
+        seqSnapshot(tr);
+        for (int i : targets) {
+            SeqStepData d = seqGetStep(tr, i);
+            d.on = false;
+            seqPutStep(tr, i, d);
+        }
+        seqClearSelection(tr);
+        seqState[tr.index].edit = -1;
+        seqDirty = true;
+    }
+
     void seqPressed(Point p, sf::Mouse::Button button, bool shift)
     {
         Track& tr = *tracks[selectedTrack.load()];
@@ -4697,6 +4724,11 @@ private:
         if (k == sf::Keyboard::Key::Tab) {
             st.scroll = (st.scroll == 0) ? seqMaxScroll(tr) : 0;
             seqDirty = true;
+            return;
+        }
+        // Delete key removes every selected step (or the current edit step).
+        if (k == sf::Keyboard::Key::Delete || k == sf::Keyboard::Key::BackSpace) {
+            seqDeleteSelected(tr);
             return;
         }
         // With several steps selected, the arrow keys move the whole block.
