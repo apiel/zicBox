@@ -4346,6 +4346,49 @@ private:
         seqDirty = true;
     }
 
+    // Move the current multi-selection by whole columns / semitones (arrow
+    // keys). Same rules as a drag-move: refuse moves that would leave the
+    // pattern or land on an unselected step.
+    void seqMoveSelected(Track& tr, int dCol, int dNote)
+    {
+        std::vector<int> sel;
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i)
+            if (seqSel[tr.index][i]) sel.push_back(i);
+        if (sel.size() < 2) return;
+        SeqSnapshot base = seqCapture(tr);
+        int L = seqPatternLen(tr);
+        bool inSel[ZIC_SEQ_STEPS] = {};
+        for (int i : sel) inSel[i] = true;
+        for (int i : sel) {
+            const SeqStepData& b = base.steps[i];
+            if (!b.on) continue;
+            int ni = i + dCol;
+            int nn = (int)b.note + dNote;
+            if (ni < 0 || ni >= L || nn < 0 || nn > 127) return;
+            if (!inSel[ni] && base.steps[ni].on) return;
+        }
+        seqSnapshot(tr);
+        for (int i = 0; i < ZIC_SEQ_STEPS; ++i) seqPutStep(tr, i, base.steps[i]);
+        for (int i : sel) {
+            SeqStepData d = seqGetStep(tr, i);
+            d.on = false;
+            seqPutStep(tr, i, d);
+        }
+        seqClearSelection(tr);
+        int first = -1;
+        for (int i : sel) {
+            SeqStepData d = base.steps[i];
+            if (!d.on) continue;
+            int ni = i + dCol;
+            d.note = (uint8_t)std::clamp((int)d.note + dNote, 0, 127);
+            seqPutStep(tr, ni, d);
+            seqSel[tr.index][ni] = true;
+            if (first < 0) first = ni;
+        }
+        if (first >= 0) seqState[tr.index].edit = first;
+        seqDirty = true;
+    }
+
     void seqPressed(Point p, sf::Mouse::Button button, bool shift)
     {
         Track& tr = *tracks[selectedTrack.load()];
@@ -4655,6 +4698,13 @@ private:
             st.scroll = (st.scroll == 0) ? seqMaxScroll(tr) : 0;
             seqDirty = true;
             return;
+        }
+        // With several steps selected, the arrow keys move the whole block.
+        if (seqSelectedCount(tr) > 1) {
+            if (k == sf::Keyboard::Key::Up) { seqMoveSelected(tr, 0, 1); return; }
+            if (k == sf::Keyboard::Key::Down) { seqMoveSelected(tr, 0, -1); return; }
+            if (k == sf::Keyboard::Key::Left) { seqMoveSelected(tr, -1, 0); return; }
+            if (k == sf::Keyboard::Key::Right) { seqMoveSelected(tr, 1, 0); return; }
         }
         if (st.edit < 0 || st.edit >= seqPatternLen(tr)) return;
         if (k == sf::Keyboard::Key::Up || k == sf::Keyboard::Key::Down ||
